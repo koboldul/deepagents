@@ -23,12 +23,20 @@ from starlette.routing import Route
 
 from deepagents_code._async import _join_task_deferring_cancellation
 from deepagents_code._cli_context import CLIContextSchema
-from deepagents_code.btw_api import btw, btw_cost
+from deepagents_code._run_queue_wakeup import install_run_queue_wakeup
+from deepagents_code.btw_api import btw, btw_cost, thread_usage
 from deepagents_code.cost_tracking import prepare_operation_cost
 from deepagents_code.hooks.interrupt import build_hook_interrupt_payload
 from deepagents_code.hooks.server_middleware import (
     HookTransportInterruptError,
     operation_hook_responses,
+)
+from deepagents_code.launch_status import RuntimeBuildError
+from deepagents_code.model_api import (
+    launch_mcp_status,
+    model_catalog,
+    model_metadata,
+    startup_model_metadata,
 )
 from deepagents_code.offload import _handoff_archive_prefix
 from deepagents_code.offload_middleware import (
@@ -61,6 +69,7 @@ if TYPE_CHECKING:
         OffloadResponse,
         _OffloadState,
     )
+    from deepagents_code.server_graph import ServerRuntime
     from deepagents_code.workspace import WorkspaceBinding
 
 logger = logging.getLogger(__name__)
@@ -165,9 +174,47 @@ async def _flush_traces() -> None:
         )
 
 
+def _log_prebuild_failure(task: asyncio.Task[ServerRuntime]) -> None:
+    """Retrieve a failed runtime prebuild so asyncio does not report it.
+
+    The first request retries the build, so it surfaces the error to the
+    client. `SystemExit` is not handled here: asyncio re-raises it out of the
+    event loop, and `get_server_runtime` has already emitted the startup-error
+    marker by then.
+    """
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if isinstance(exc, Exception):
+        logger.warning(
+            "Server runtime prebuild failed; the first request retries it",
+            exc_info=exc,
+        )
+
+
+def _start_runtime_prebuild() -> asyncio.Task[ServerRuntime]:
+    """Start building the default runtime while the client polls for health.
+
+    The client asks for the graph only after `/ok` answers. Building here
+    overlaps the build with that poll interval. `get_server_runtime` caches the
+    result under a lock, so the first request joins this build.
+
+    Returns:
+        The background build task.
+    """
+    from deepagents_code.server_graph import ensure_launch_build
+
+    task = ensure_launch_build()
+    task.add_done_callback(_log_prebuild_failure)
+    return task
+
+
 @asynccontextmanager
 async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
-    """Flush buffered traces once the server stops serving.
+    """Prepare the server, then flush buffered traces once serving stops.
+
+    Startup patches the run queue to start new runs without the poll delay
+    (see `_run_queue_wakeup`) and prebuilds the runtime.
 
     `Client` registers an `atexit` handler that only closes its session, never
     flushes, so without this hook anything still queued when dcode signals the
@@ -180,10 +227,16 @@ async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
     Yields:
         Control for the lifetime of the application.
     """
+    install_run_queue_wakeup()
+    prebuild = _start_runtime_prebuild()
     try:
         yield
     finally:
         try:
+            # Join the cancelled build so its own cleanup finishes before
+            # extensions shut down.
+            prebuild.cancel()
+            await asyncio.wait((prebuild,))
             from deepagents_code.extensions.runtime import shutdown_server_extensions
 
             await shutdown_server_extensions()
@@ -333,7 +386,7 @@ async def workspace(request: Request) -> JSONResponse:
         runtime = await get_server_runtime(binding)
     except WorkspaceConflictError as exc:
         return _workspace_conflict_response(exc)
-    except SystemExit:
+    except SystemExit, RuntimeBuildError:
         logger.exception("Workspace runtime build failed for thread %s", thread_id)
         detail = _runtime_unavailable_detail("this workspace cannot be used")
         return JSONResponse({"detail": detail}, status_code=503)
@@ -396,6 +449,13 @@ def _extensions(request: Request) -> JSONResponse:
 # calling it per request -- and this route runs once per hook resume round --
 # would leak a pool for the lifetime of the server.
 _client: Any = None
+
+
+def _ownership_headers(context: Mapping[str, Any]) -> dict[str, str]:
+    from deepagents_code.thread_ownership import OWNER_KEY
+
+    token = context.get(OWNER_KEY)
+    return {OWNER_KEY: token} if isinstance(token, str) else {}
 
 
 def _thread_client() -> Any:  # noqa: ANN401  # untyped LangGraph SDK client
@@ -627,6 +687,34 @@ def _validate_context(context: dict[str, Any]) -> None:
         raise TypeError(msg)
 
 
+_OFFLOAD_TRIGGERS = frozenset({"manual", "idle"})
+"""Values a client may send as `context.offload_trigger`."""
+
+
+def _offload_trigger(context: Mapping[str, object], *, handoff: bool) -> str:
+    """Label why this offload ran, for the summarizer's trace metadata.
+
+    Lets traces separate idle compaction from a user's `/offload` so the
+    feature's cost effect can be measured. Telemetry only: an absent or
+    unrecognized value is recorded as `manual` rather than rejected.
+
+    Args:
+        context: The request's runtime context.
+        handoff: Whether this is a handoff summary for a new thread.
+
+    Returns:
+        `handoff`, `idle`, or `manual`.
+    """
+    if handoff:
+        return "handoff"
+    trigger = context.get("offload_trigger")
+    return (
+        trigger
+        if isinstance(trigger, str) and trigger in _OFFLOAD_TRIGGERS
+        else "manual"
+    )
+
+
 def _checkpoint_id(state: Mapping[str, object]) -> str:
     checkpoint = state.get("checkpoint")
     value = checkpoint.get("checkpoint_id") if isinstance(checkpoint, Mapping) else None
@@ -733,7 +821,7 @@ def _checkpoint_model_context(
     A bare spec cannot carry an endpoint, but it can still name a provider the
     server holds credentials for, which would send conversation history
     somewhere the thread's owner never chose. A mid-session
-    `/summarization-model` override therefore does not apply to `/offload`.
+    `/offload model` override therefore does not apply to `/offload`.
 
     Args:
         context: Validated request context.
@@ -839,6 +927,8 @@ async def _commit_state_update(
     checkpoint_id: str,
     update: dict[str, Any],
     prepared: PreparedOperationCost,
+    *,
+    headers: dict[str, str] | None = None,
 ) -> None:
     """Persist the summary reservation and settle its claimed model cost.
 
@@ -847,7 +937,9 @@ async def _commit_state_update(
             advanced and its outcome cannot be determined.
     """
     try:
-        await client.threads.update_state(thread_id, update)
+        await client.threads.update_state(
+            thread_id, update, **({"headers": headers} if headers else {})
+        )
     except BaseException as exc:
         outcome = await _write_landed(client, thread_id, checkpoint_id)
         if outcome != "unchanged":
@@ -926,6 +1018,8 @@ async def _commit_deferred_archive(
     execution: OffloadExecution,
     update: dict[str, Any],
     prepared: PreparedOperationCost,
+    *,
+    headers: dict[str, str] | None = None,
 ) -> None:
     """Reserve summary state, then append and link its archive transactionally.
 
@@ -935,10 +1029,14 @@ async def _commit_deferred_archive(
     """
     archive = execution.archive
     if archive is None:
-        await _commit_state_update(client, thread_id, checkpoint_id, update, prepared)
+        await _commit_state_update(
+            client, thread_id, checkpoint_id, update, prepared, headers=headers
+        )
         return
     async with _archive_lock(archive.session_id):
-        await _commit_state_update(client, thread_id, checkpoint_id, update, prepared)
+        await _commit_state_update(
+            client, thread_id, checkpoint_id, update, prepared, headers=headers
+        )
         try:
             append = await archive.write()
         except Exception:
@@ -952,7 +1050,9 @@ async def _commit_deferred_archive(
         event = archive.update(append.path)["_summarization_event"]
         try:
             await client.threads.update_state(
-                thread_id, {"_summarization_event": event}
+                thread_id,
+                {"_summarization_event": event},
+                **({"headers": headers} if headers else {}),
             )
         except BaseException as exc:
             landed = await _archive_path_landed(client, thread_id, append.path)
@@ -981,6 +1081,8 @@ async def _commit_handoff(
     checkpoint_id: str,
     execution: OffloadExecution,
     prepared: PreparedOperationCost,
+    *,
+    headers: dict[str, str] | None = None,
 ) -> None:
     """Save the summarizer's cost and transcript without compacting the source.
 
@@ -989,7 +1091,7 @@ async def _commit_handoff(
     """
     if prepared.update:
         await _commit_state_update(
-            client, thread_id, checkpoint_id, prepared.update, prepared
+            client, thread_id, checkpoint_id, prepared.update, prepared, headers=headers
         )
     else:
         prepared.rollback()
@@ -1096,7 +1198,7 @@ async def _execute_offload(
             server = await get_server_runtime(binding)
         except WorkspaceConflictError as exc:
             raise _OffloadConflictError(str(exc)) from exc
-        except SystemExit as exc:
+        except (SystemExit, RuntimeBuildError) as exc:
             msg = _runtime_unavailable_detail("/offload is unavailable")
             raise _OffloadUnavailableError(msg) from exc
         runtime = Runtime[CLIContextSchema](
@@ -1109,10 +1211,14 @@ async def _execute_offload(
             {
                 "configurable": {
                     "thread_id": thread_id,
+                    **_ownership_headers(context),
                     "checkpoint_id": checkpoint_id,
                     "checkpoint_ns": namespace,
                     "run_id": operation_id,
-                }
+                },
+                "metadata": {
+                    "dcode_offload_trigger": _offload_trigger(context, handoff=handoff)
+                },
             },
         )
         token = var_child_runnable_config.set(config)
@@ -1151,7 +1257,14 @@ async def _execute_offload(
         prepared = prepare_operation_cost(state, thread_id)
         if handoff:
             return await _settle(
-                _commit_handoff(client, thread_id, checkpoint_id, execution, prepared),
+                _commit_handoff(
+                    client,
+                    thread_id,
+                    checkpoint_id,
+                    execution,
+                    prepared,
+                    headers=_ownership_headers(context),
+                ),
                 execution,
             )
         update: dict[str, Any] = {**execution.update, **prepared.update}
@@ -1186,6 +1299,7 @@ async def _execute_offload(
                 execution,
                 update,
                 prepared,
+                headers=_ownership_headers(context),
             ),
             execution,
         )
@@ -1344,31 +1458,79 @@ async def cancel_offload(request: Request) -> JSONResponse:
     return JSONResponse({"status": _operation_outcomes.get(key, "finished")})
 
 
+# `include_in_schema=False` keeps these private dcode routes out of the server's
+# OpenAPI spec. Starlette parses each handler docstring as YAML for that spec;
+# Google-style docstrings fail to parse and log one traceback per route at
+# every server start.
 app = Starlette(
     lifespan=_lifespan,
     routes=[
-        Route("/dcode/threads/{thread_id:str}/btw", btw, methods=["POST"]),
-        Route("/dcode/threads/{thread_id:str}/cost", btw_cost, methods=["GET"]),
+        Route(
+            "/dcode/model",
+            startup_model_metadata,
+            methods=["GET"],
+            include_in_schema=False,
+        ),
+        Route(
+            "/dcode/mcp/status",
+            launch_mcp_status,
+            methods=["GET"],
+            include_in_schema=False,
+        ),
+        Route(
+            "/dcode/threads/{thread_id:str}/models",
+            model_catalog,
+            methods=["POST"],
+            include_in_schema=False,
+        ),
+        Route(
+            "/dcode/threads/{thread_id:str}/model",
+            model_metadata,
+            methods=["POST"],
+            include_in_schema=False,
+        ),
+        Route(
+            "/dcode/threads/{thread_id:str}/btw",
+            btw,
+            methods=["POST"],
+            include_in_schema=False,
+        ),
+        Route(
+            "/dcode/threads/{thread_id:str}/cost",
+            btw_cost,
+            methods=["GET"],
+            include_in_schema=False,
+        ),
+        Route(
+            "/dcode/threads/{thread_id:str}/usage",
+            thread_usage,
+            methods=["GET"],
+            include_in_schema=False,
+        ),
         Route(
             "/dcode/threads/{thread_id:str}/workspace",
             workspace,
             methods=["POST"],
+            include_in_schema=False,
         ),
         Route(
             "/dcode/threads/{thread_id:str}/offload",
             offload,
             methods=["POST"],
+            include_in_schema=False,
         ),
         Route(
             "/dcode/threads/{thread_id:str}/handoff",
             _handoff,
             methods=["POST"],
+            include_in_schema=False,
         ),
         Route(
             "/dcode/threads/{thread_id:str}/offload/{operation_id:str}/cancel",
             cancel_offload,
             methods=["POST"],
+            include_in_schema=False,
         ),
-        Route("/extensions", _extensions, methods=["GET"]),
+        Route("/extensions", _extensions, methods=["GET"], include_in_schema=False),
     ],
 )

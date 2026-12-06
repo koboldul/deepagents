@@ -173,6 +173,11 @@ if os.name == "nt":
             ("Trustee", _TRUSTEE_W),
         ]
 
+    class _SidPointer(ctypes.c_void_p):
+        """SID pointer retaining its owning token buffer."""
+
+        _buffer: ctypes.Array[ctypes.c_byte]
+
     _ADVAPI32 = ctypes.WinDLL("advapi32", use_last_error=True)
     _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _KERNEL32.GetCurrentProcess.restype = wintypes.HANDLE
@@ -251,9 +256,9 @@ if os.name == "nt":
             ):
                 raise ctypes.WinError(ctypes.get_last_error())
             # TOKEN_USER begins with a single pointer to the user's SID.
-            sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p)).contents
+            sid = ctypes.cast(buffer, ctypes.POINTER(_SidPointer)).contents
             # Keep the backing buffer alive by attaching it to the pointer object.
-            sid._buffer = buffer  # type: ignore[attr-defined]
+            sid._buffer = buffer
             return sid
         finally:
             _KERNEL32.CloseHandle(token)

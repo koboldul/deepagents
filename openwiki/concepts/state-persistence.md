@@ -1,148 +1,150 @@
 ---
 type: persistence architecture
-title: State, Checkpoints, and Persistent Records
-description: Explains Talon's independent checkpoint, conversation-history, vector-index, assistant-home, and cron-record stores, including backend selection, recovery, scope, and single-process concurrency boundaries.
-tags: [talon, persistence, checkpoints, history, archives, scheduling, recovery]
-verified:
-  - by: openwiki/0.4.2
-    at: 2026-10-02T08:06:05.669Z
+title: State and Persistence
+description: Explains checkpoint authority, dcode's fenced SQLite sessions, recoverable offload archives, and the supplied-persistence boundary in Talon.
+tags: [dcode, persistence, checkpoints, sqlite, threads, offload, talon]
 sources:
-  - id: openwiki-source-6a038e6e1a11f450bcafce54
-    resource: repo://libs/talon/deepagents_talon/__main__.py
-  - id: openwiki-source-995d5d95882808a64071f617
-    resource: repo://libs/talon/deepagents_talon/archive_saver.py
-  - id: openwiki-source-c2be68f237284dc06b9c12f7
-    resource: repo://libs/talon/deepagents_talon/checkpoint_backends.py
-  - id: openwiki-source-81698d033a5726401d48b135
-    resource: repo://libs/talon/deepagents_talon/config.py
-  - id: openwiki-source-f55101eb12af3c6ae9b9d823
-    resource: repo://libs/talon/deepagents_talon/cron/jobs.py
-  - id: openwiki-source-470e982344d3fb19aa4cd0a7
-    resource: repo://libs/talon/deepagents_talon/history_backends.py
-  - id: openwiki-source-2318fb8a25701a5cdae717fe
-    resource: repo://libs/talon/deepagents_talon/history_vector_backends.py
-  - id: openwiki-source-6801a88de6305bc8cbdd259f
-    resource: repo://libs/talon/deepagents_talon/host.py
+  - id: openwiki-source-15628256fe9cd22197db74ed
+    resource: repo://libs/code/AGENTS.md
+  - id: openwiki-source-e6ad64b6a7d1df658edc7234
+    resource: repo://libs/code/deepagents_code/_checkpointer_adapter.py
+  - id: openwiki-source-fdf5afeb1dd1d11652374e88
+    resource: repo://libs/code/deepagents_code/app.py
+  - id: openwiki-source-b9ef532d79a0667acf40e58b
+    resource: repo://libs/code/deepagents_code/client/launch/server_manager.py
+  - id: openwiki-source-dd104912040624b0d673c588
+    resource: repo://libs/code/deepagents_code/goal_state_notice.py
+  - id: openwiki-source-8896ee5af2462c92e51bfb6e
+    resource: repo://libs/code/deepagents_code/local_context.py
+  - id: openwiki-source-ea1089f0d7536fbc96c64866
+    resource: repo://libs/code/deepagents_code/offload_api.py
+  - id: openwiki-source-c100a7d2ff8c43af8ad1b816
+    resource: repo://libs/code/deepagents_code/offload_middleware.py
+  - id: openwiki-source-9b6cab59e92c8914079f0f53
+    resource: repo://libs/code/deepagents_code/offload.py
+  - id: openwiki-source-620b4c9d0fcbd4c7e6aa0120
+    resource: repo://libs/code/deepagents_code/resume_state.py
+  - id: openwiki-source-0f8622164498a685abc913d5
+    resource: repo://libs/code/deepagents_code/sessions.py
+  - id: openwiki-source-91c9283d1547adfffd627c43
+    resource: repo://libs/code/deepagents_code/thread_ownership.py
+  - id: openwiki-source-ca29473cdf65d6660e2b952b
+    resource: repo://libs/code/tests/unit_tests/test_goal_state_persistence.py
+  - id: openwiki-source-6a586415ef68cbe7c7967a41
+    resource: repo://libs/code/tests/unit_tests/test_offload_api.py
+  - id: openwiki-source-b3af62e14b5dc835d32e7ee0
+    resource: repo://libs/code/tests/unit_tests/test_offload.py
+  - id: openwiki-source-741a8367ab94ac2f6fd8146f
+    resource: repo://libs/code/tests/unit_tests/test_resume_state.py
+  - id: openwiki-source-a5e918d96b1dae3f7adec3f5
+    resource: repo://libs/code/tests/unit_tests/test_thread_ownership.py
+  - id: openwiki-source-0fc0e47059e4d07e23e50be2
+    resource: repo://libs/deepagents/deepagents/graph.py
+  - id: openwiki-source-dc64f28a66d10932b86fcd61
+    resource: repo://libs/deepagents/tests/unit_tests/test_messages_reducer.py
+  - id: openwiki-source-e93ea9e1f8eb3113683abb76
+    resource: repo://libs/partners/quickjs/langchain_quickjs/middleware.py
+  - id: openwiki-source-284870d46988a0957cf01b5c
+    resource: repo://libs/partners/quickjs/tests/unit_tests/test_snapshot_persistence.py
   - id: openwiki-source-665a21e2fbd09a89d3f13ac0
     resource: repo://libs/talon/deepagents_talon/runtime.py
-  - id: openwiki-source-811fef57cecdbee2ba06a7b5
-    resource: repo://libs/talon/deepagents_talon/store_archive.py
-  - id: openwiki-source-fcdff263e59dd54dfd953e9b
-    resource: repo://libs/talon/deepagents_talon/store_records.py
-  - id: openwiki-source-fdd0c2c3830b8e9a88502a57
-    resource: repo://libs/talon/README.md
-  - id: openwiki-source-c996df77875d3c6b30ca07cf
-    resource: repo://libs/talon/tests/unit_tests/test_archive_saver.py
-  - id: openwiki-source-628fd919fd2bdb09579bfb16
-    resource: repo://libs/talon/tests/unit_tests/test_checkpoint_backends.py
-  - id: openwiki-source-c804dd581207efbddccb706e
-    resource: repo://libs/talon/tests/unit_tests/test_conversation_deletion.py
-  - id: openwiki-source-d723914ebb96abaf33d45325
-    resource: repo://libs/talon/tests/unit_tests/test_cron_concurrency.py
-  - id: openwiki-source-f2859f71853cf2cbdb40aaa3
-    resource: repo://libs/talon/tests/unit_tests/test_scheduled_history.py
-  - id: openwiki-source-06d3e41642ffa8b7153931b6
-    resource: repo://libs/talon/tests/unit_tests/test_store_archive.py
-generated: { by: "openwiki/0.4.2", at: "2026-10-02T08:06:05.669Z" }
+verified:
+  - by: openwiki/0.4.2
+    at: 2026-12-01T08:05:31.416Z
+generated: { by: "openwiki/0.4.2", at: "2026-12-01T08:05:31.416Z" }
 ---
 
-# State, Checkpoints, and Persistent Records
+# State and Persistence
 
-Talon persistence is split by purpose. A LangGraph checkpoint makes an agent thread resumable; a conversation archive makes selected chat history retrievable; a vector index accelerates retrieval but is derived; and the assistant home holds operational and scheduler state. These stores do **not** form one transaction, do not share one retention lifecycle, and checkpoint and history backends are selected independently.
+A conversation thread spans several persistence domains, not one transaction. The LangGraph checkpointer is authoritative for resumable graph state and pending writes. dcode adds local SQLite metadata and optional history archives; middleware can have checkpointed private state plus bounded in-process caches. Each domain has a distinct writer, recovery contract, and failure behavior.
 
-> **Experimental and local-only boundary:** Talon is experimental, alpha-status software. It is not intended for production or enterprise use, and it is not a production or multi-tenant security boundary. Channel access should be treated as access to the operator's agent, credentials, tools, and host resources; sandboxing is opt-in and does not cover every integration.
+## Ownership and durability
+
+| Layer | Authority and owner | Survives restart? | Purpose |
+| --- | --- | --- | --- |
+| Graph checkpoint | Configured LangGraph checkpointer | Only when the supplied saver is durable | `messages`, private channels, and pending graph work for a checkpoint. |
+| dcode session database | Local `sessions.db`, including the fenced SQLite saver and side tables | Yes, on the local state volume | Local checkpoints plus names, discovery/count data, prompts, and costs. |
+| Offload archive | Local Markdown storage or the configured server/sandbox backend | Only if that archive backend is durable | An offloaded-history or handoff recovery artifact; it is linked to state by a separate protocol. |
+| Process-local memory | Middleware/runtime process | No | Warm interpreter contexts and fork-only local-context snapshots. |
+
+```mermaid
+flowchart TD
+    Graph["checkpoint state and pending writes"] --> Resume["resume a selected checkpoint"]
+    SQLite["dcode sessions database"] --> Discovery["local thread listing and labels"]
+    Archive["offload archive"] --> Recovery["recover compacted history"]
+    Graph --> Link["state can link an archive path"]
+    Cache["process-local cache"] --> Warm["warm-process behavior only"]
+```
+*State, SQLite metadata, archives, and caches can reference one another but are not one backup or atomic commit domain.*
+
+## Checkpoint state and replay invariants
+
+`DeepAgentState.messages` is a `DeltaChannel` using `_messages_delta_reducer` with a snapshot frequency of 50. This changes message checkpoint growth from quadratic to linear, but a delta checkpoint can omit the inline `messages` value. Readers must replay its writes rather than interpret an omitted inline value as an empty conversation. dcode's message-count projection does this: it reconstructs root-namespace messages in checkpoint/task/index order and includes pending writes when reading head state.
+
+Stable, non-`None` message IDs are therefore a persistence invariant, not presentation data. IDs must survive checkpoint serialization, delta replay, and later synchronous or asynchronous turns; regenerating one during a projection, reducer change, or migration breaks identity-based history handling. The message-reducer regression suite covers object and dictionary inputs, replay from a `None` snapshot, resumed turns, and `REMOVE_ALL_MESSAGES` reset semantics.
+
+The SQLite saver writes every graph-state channel inline at each step, except for delta-encoded `messages`; it does not deduplicate blobs. Keep rendered prompts, file contents, caches, and other large or derivable values out of both public and private state channels. Use a per-thread side table when the value does not belong to checkpoint authority.
+
+Some private channels deliberately persist model-visible or resume-only facts. Goal and rubric state is represented to the model by a versioned, fingerprinted framework-owned `HumanMessage` that transcript and title projections hide. Before a model call, dcode reconciles that notice with the active summary cutoff, postpones reconciliation while dangling tool calls need repair, and replaces malformed or stale notices. `ResumeStateMiddleware` records latest-model context-token usage in the checkpoint, while the resume schema separates successful-turn facts from goal/rubric values that may be client- or graph-written. Reading a selected checkpoint rehydrates those values as of that checkpoint, rather than deriving a thread-wide aggregate.
+
+## dcode sessions: local SQLite and writer fencing
+
+Local dcode state resides in hardened `DEFAULT_STATE_DIR/sessions.db`. `get_checkpointer()` creates an ownership-fenced `AsyncSqliteSaver`. Thread discovery is intentionally metadata-oriented: a covering index lets the listing query obtain checkpoint metadata without scanning blob-bearing state rows. Thread names live in `dcode_thread_names`, take precedence over legacy checkpoint metadata, and use an atomic conditional rename so automatic naming cannot overwrite an existing name.
+
+A client reserves a writable thread with operating-system locks and a random fencing token. Each owned saver checkpoint or pending-write mutation enters the writer gate and validates that the token still belongs to a live reservation. This prevents a stale process from writing after ownership has moved. Deletion takes the same boundary and refuses a thread reserved by another client. Mutation completion is shielded from task cancellation: if cancellation arrives while an operation is running, the code first lets the mutation settle and then re-raises cancellation.
+
+Connection teardown has a separate cancellation concern. dcode records the SQLite handle from the aiosqlite worker while opening, explicitly closes it on interrupted setup, and drains the worker thread after close. This avoids leaked handles and callbacks attempting to use an already-closed event loop.
+
+Deletion removes checkpoint and write rows with names, cached counts, prompts, and side-question costs. It then attempts local compaction-archive and source-owned handoff-snapshot cleanup. Filesystem cleanup is best effort: its failure is logged and does not alter the result of checkpoint deletion.
+
+The development server uses the same database path through `DEEPAGENTS_CODE_SERVER_DB_PATH`. Its generated checkpointer factory installs the delta-history compatibility shim and creates the ownership-fenced saver. The shim is deliberately idempotent and best effort: it forwards the private LangGraph API adapter to an inner saver only when that saver overrides the base delta-history method; otherwise it retains the base ancestor walk.
+
+## Offload archives, compaction, and handoff
+
+Local offloaded history uses a hardened `conversation_history` directory under the user profile when possible. When that location cannot be used, dcode creates private temporary storage and marks it ephemeral. Retention is a non-raising sweep controlled by `history.retention_days`. These Markdown files are recovery artifacts, not the graph checkpoint.
+
+Server-owned offload is guarded as a cross-store protocol. It serializes by thread, accepts an idle or error-status registered thread only when the checkpoint has no pending `next`, tasks, or interrupts, and rereads the checkpoint after compaction. An advanced checkpoint discards the completed summary rather than applying it to newer state. The commit guard allows only `OffloadStateUpdate` channels. In particular, it excludes `messages`, because this route commits against the latest state and must never add or clobber conversation turns outside their graph run.
+
+Client-supplied offload context is untrusted at the HTTP boundary. dcode strips endpoint, proxy, client, transport, and header parameters, then replaces request model selection and model parameters with trusted values checkpointed by a successful turn. This prevents a client from routing credentialed summarization to an arbitrary endpoint.
 
 ```mermaid
 sequenceDiagram
-    participant Runtime as Talon runtime
-    participant Saver as ConversationSaver
-    participant Checkpoint as LangGraph checkpoint store
-    participant Archive as Chat-scoped archive
-    participant Vectors as Optional vector index
-
-    Runtime->>Saver: root checkpoint with trusted scope
-    Saver->>Archive: register session ownership
-    Saver->>Checkpoint: persist checkpoint
-    Saver->>Archive: append changed message revisions
-    Saver->>Archive: acknowledge checkpoint
-    Archive->>Vectors: schedule derived indexing
+    participant Caller as Offload caller
+    participant Service as Offload service
+    participant Store as Checkpoint store
+    participant Archive as Archive backend
+    Caller->>Service: request compaction
+    Service->>Store: check idle state and checkpoint
+    Service->>Service: compact and recheck checkpoint
+    Service->>Store: reserve summary state
+    Service->>Archive: append reversible archive
+    Service->>Store: link archive path
+    Store-->>Service: linked, absent, or unreadable
+    Service-->>Caller: complete, rollback, or indeterminate
 ```
-*An eligible interactive checkpoint is persisted before its transcript revisions; archive acknowledgement records completion across two independent stores.*
+*The archive link is a recoverable protocol across stores, rather than a distributed transaction.*
 
-## Ownership map
+For an archive-bearing compaction, the service reserves the summary state before appending the archive under a per-session lock, then stores the resulting path in `_summarization_event`. If linking throws, it reads state back: a confirmed link succeeds, a confirmed missing link rolls the archive append back, and an unreadable result is reported as indeterminate. The final commit is allowed to settle before a request cancellation is re-raised, so cancellation cannot leave the caller assuming that an in-flight write was simply abandoned.
 
-| Record | Owner and identity | Durability role |
-| --- | --- | --- |
-| Graph checkpoint and pending writes | URI-selected LangGraph checkpointer, keyed by graph thread ID | Resume executable agent state. The default is the assistant home's `checkpoints.sqlite`. |
-| Conversation archive | `StoreConversationArchive`, scoped by trusted channel and chat, with a session registration | Read, list, search, and erase chat history independently of graph-state mechanics. |
-| Semantic vectors | A separate vector store/index keyed to archive material and an embedding generation | Derived retrieval data; it can be rebuilt from retained transcript metadata. |
-| Assistant operational records | Per-assistant home | Holds model and conversation selection state, channel state, policies, media, and cron state. |
-| Cron records | `<assistant home>/cron/jobs.json`, keyed by cron job ID | Durable job definitions, schedule progress, origin, delivery choice, and last-run outcome. |
+A cache handoff has different semantics: it leaves source context uncompacted, saves a source-owned recovery transcript, and seeds a child thread from the returned summary. The client writes a local discovery seed only when server checkpoints are not shared. Hash-prefixed recovery snapshots belong to their source and can be removed when that source is deleted, including snapshots left by incomplete child creation.
 
-Do not treat an archive as a backup of arbitrary graph state, or a vector index as the transcript authority. Likewise, deleting chat history does not imply deletion of cron jobs, assistant-home files, traces, or external backups.
+## Process-local context and supplied persistence
 
-## Assistant home and checkpoint selection
+`LocalContextMiddleware` persists its private local-context snapshot, summary cutoff, and fingerprint in graph state. It additionally maintains a bounded process-local parent-snapshot cache solely to let forked subagents reuse a byte-identical prompt prefix. A cache miss after restart falls back to detection; it is not lost durable state. When context changes after summary, the update is appended as an internal message rather than rewriting that cached prompt prefix.
 
-`TalonConfig` validates the assistant ID before deriving a home, normally `~/.deepagents/<assistant_id>`. IDs are safe path components (1–128 letters, digits, underscores, hyphens, or dots, excluding `.` and `..`). Home creation and materialized state directories use mode `0700`; state-path access verifies that the resolved file is directly inside the expected assistant home. Keep this home outside an agent workspace and manage filesystem access separately.
+QuickJS thread mode persists an isolated interpreter snapshot in private checkpoint state and restores it lazily. Snapshots are a delta chain, are cleared when oversize or on snapshot failure, and can be authenticated with an HMAC tied to the slot ID. If the checkpointer is shared or not fully trusted, configure `snapshot_signing_key`; without it, restored snapshots have no integrity check.
 
-The home is operational state, not just a database directory. Relevant records include:
+Talon makes persistence a host-supplied boundary. `DeepAgentRuntime` passes a supplied checkpointer to the Deep Agents graph; absent one, `_transcript_saver()` returns `InMemorySaver`, so restart recovery is not durable by default. On shutdown Talon cancels background workers before closing resources. If workers do not stop, it deliberately leaves resources open rather than close a checkpointer under a writer and risk incomplete persistence.
 
-- `checkpoints.sqlite` for the default persistent LangGraph checkpoints;
-- `conversations.json`, `models.json`, and `smart-model.json` for active conversation generations and model choices;
-- `channels/`, `cron/`, tool policy, and inbound media directories; and
-- fingerprint-specific `history-vectors-<generation>.sqlite` files when local vector indexing is used.
+`recover_interrupted()` only works from the latest committed snapshot. It repairs a dangling tool-call batch through `PatchToolCallsMiddleware`, then appends the repair and an interruption marker using the committed checkpoint configuration. It does not recreate uncheckpointed work.
 
-`DEEPAGENTS_TALON_CHECKPOINT_URI` selects the checkpointer independently of `DEEPAGENTS_TALON_HISTORY_URI`. When it is unset, `open_checkpointer()` uses the local checkpoint path as a file URI. Built-in schemes are `sqlite` and `file`, `postgres` and `postgresql`, and `mongodb` and `mongodb+srv`; remote URIs require both a host and database name. SQLite accepts a file path without a host. PostgreSQL setup is bounded to 15 seconds, while MongoDB uses finite server, connect, and socket timeouts.
+## Change and test guidance
 
-An unknown scheme must have **exactly one** installed `deepagents_talon.checkpoint_backends` entry-point plugin. Its factory receives the unchanged URI and returns an async context manager yielding a ready async `BaseCheckpointSaver`; the plugin owns setup, connection options, bounded startup, cancellation, and cleanup. Built-ins take precedence. Startup exceptions other than configuration/import errors become a generalized `TalonConfigError`, so credentials embedded in a URI are not shown to the operator.
+- Preserve stable message IDs and delta replay behavior. Run `libs/deepagents/tests/unit_tests/test_messages_reducer.py` when changing reducers or checkpoint resume behavior.
+- Route local dcode writes through the fenced saver and preserve the cancellation-safe completion path. Exercise `libs/code/tests/unit_tests/test_thread_ownership.py` for lease and stale-writer behavior.
+- Keep database deletion authoritative before best-effort local archive cleanup; do not represent these domains as transactional.
+- Preserve offload's idle/recheck/allowlist boundary and reserve → append → link-or-verify ordering. `libs/code/tests/unit_tests/test_offload_api.py` covers the server protocol.
+- Treat checkpointed private state as versioned persisted input: validate old or malformed values and preserve selected-checkpoint semantics. Use `libs/code/tests/unit_tests/test_resume_state.py` and `libs/code/tests/unit_tests/test_goal_state_persistence.py`.
+- For durable Talon conversations, supply and operate a durable checkpointer; test interruption recovery against that concrete saver.
 
-For a configured model host, the CLI opens both the selected checkpointer and history archive as owned async contexts, then passes `ConversationSaver(checkpointer, archive=archive)` to the agent. The contexts close after the host stops. Embedding hosts can supply a compatible saver directly, but must wrap it in `ConversationSaver` to get history tools and coordinated archival behavior. Changing a checkpoint URI does not migrate existing data; importantly, remote checkpoint thread IDs are **not** automatically namespaced by assistant ID. Use separate databases or an application-level thread-ID convention when assistants share a remote backend.
-
-## Archive writes: a repairable two-store boundary
-
-`ConversationSaver` bridges a LangGraph `BaseCheckpointSaver` and `StoreConversationArchive`. Synchronous write and administrative copy/prune APIs are deliberately unsupported so writes cannot silently bypass archival. A shared async lock serializes checkpoint/archive changes, reset, and selected deletion.
-
-Only a root graph checkpoint carrying trusted `talon_history_channel` and `talon_history_chat` metadata is archive-eligible. Nested graph namespaces and unscoped writes remain normal checkpoints but do not enter the archive. Before checkpoint mutation, the wrapper registers the thread's archive ownership; a session is bound to its first scope and cannot subsequently move to another chat. The narrowly defined compatibility exception preserves legacy Slack public-thread history when it is accessed through its parent channel scope.
-
-For an eligible write, the wrapper determines changed message revisions, persists the graph checkpoint, appends those revisions to the archive, then stores an archive acknowledgement for that checkpoint. There is no transaction spanning checkpoint and archive storage:
-
-- If checkpoint persistence fails, uncommitted messages are not archived.
-- If archive append fails after a successful checkpoint, the error propagates and the checkpoint remains a repair condition. Retrying the same checkpoint repairs the archive without duplicate revisions because archive chunks are revision-idempotent.
-- Cancellation is shielded until the in-progress checkpoint/archive operation finishes, then cancellation is re-raised. Reset or deletion therefore cannot race an unfinished append.
-
-Archive deletion follows the analogous retryable ordering: delete a backend thread first, then remove its archive registration. A failed step leaves the registration available for retry. Selected deletion rejects empty IDs, the current session, and running sessions; it only acts on sessions owned by the supplied chat scope. A batch can be partially complete, so retry the same requested IDs rather than assuming all-or-nothing erasure.
-
-## Archive store, recovery, and delivery visibility
-
-`StoreConversationArchive` stores transcript metadata through `StoreRecords`; metadata and vectors must be distinct `BaseStore` instances. It requires one active writer per namespace, read-after-write consistency, and no automatic TTL. Its bounded redo journal serializes access in-process, recovers a prior journal before records are exposed, writes the journal before an idempotent batch, and removes it only after successful replay. This makes partial batches restartable; it is neither a distributed lock nor a transaction with the checkpoint database.
-
-Archive setup recovers records before retrieval or indexing begins, and close waits for active vector work. Session scope is authoritative: archive entries and deletion cannot cross channels or chats. Retrieval itself is bounded—pages are at most 20 items and scans stop at 500 records rather than silently claiming a complete result beyond that budget.
-
-The archive distinguishes generated model output from a reply confirmed as delivered by the host. `record_delivery()` promotes the matching final reply (or records a delivery-specific entry) only after the host reports successful send, making it eligible for semantic indexing. If this post-delivery archive recording fails, the host logs it rather than changing the delivery result; delivery and history indexing are separate outcomes.
-
-## History backends and derived vector indexes
-
-`DEEPAGENTS_TALON_HISTORY_URI` selects archive metadata storage. If it is unset, history uses a separate SQLite connection to `checkpoints.sqlite`; SQLite or `file`, MongoDB, and PostgreSQL schemes are built in. Another scheme requires exactly one installed `deepagents_talon.history_backends` entry-point plugin. Archive records are namespaced by `("talon", assistant_id)`, allowing assistants to share a backend without sharing history.
-
-Talon validates URI syntax at configuration time. Metadata startup, archive startup, and plugin failures are converted to generalized configuration errors so connection strings and credentials are not reflected in the user-facing error. Backend plugins are operator-installed, trusted code, not an isolation boundary.
-
-Vector search is optional and independently configured. Metadata remains in the archive store while a vector backend—built in for the selected scheme or supplied by exactly one `deepagents_talon.history_vector_backends` plugin—holds embeddings. An embedding fingerprint guards reuse. If a retained index is incompatible, startup refuses it unless `DEEPAGENTS_TALON_HISTORY_REINDEX=1` is explicitly set; reindexing erases and rebuilds vectors while retaining transcripts, records durable progress, and resumes after interruption. Back up and erase transcript metadata independently from vectors, since vectors are reconstructible derived data.
-
-## Scheduled work and cron records
-
-`CronJobStore` persists an assistant-scoped, versioned `jobs.json`. A job records its assistant, prompt, schedule and repeat state, enablement, next/last/claim times, last status and error, delivery target, and origin. Origin contains the source conversation and channel plus optional sender and `history_chat`, allowing a scheduled Discord or Slack job to use the appropriate parent chat scope.
-
-Publication is an atomic-file-replacement protocol: Talon serializes the complete JSON envelope to a temporary file in the cron directory, flushes and fsyncs it, sets mode `0600`, replaces `jobs.json`, and fsyncs the directory. Every live `CronJobStore` in a process that addresses the same resolved file shares a reentrant lock. That lock covers reads and complete mutations, preserving read-modify-write operations and exclusive claims even across separate store instances; it does not cover job execution or delivery. Other processes and external writers are not coordinated: each file must have one owning process. Atomic replacement is durable publication under that single-process contract, **not** a distributed transaction or cross-process cron coordination mechanism.
-
-A scheduled invocation uses its own `:talon-cron` graph thread. When its origin has a trusted history scope, it may read that chat's archive; its graph writes are marked archive-read-only, so the unattended trace does not become transcript entries. It cannot delete history. The cron session registration is nevertheless retained so a chat reset can erase its owned checkpoint. If—and only if—the host successfully delivers a non-silent final result to the destination, it separately records that delivered reply into the origin chat's archive.
-
-## Operating and testing this boundary
-
-- Back up and set retention independently for checkpoints, assistant-home records, archive metadata, cron JSON, and vectors. A successful archive search does not prove a checkpoint can be resumed, and a checkpoint does not prove archive acknowledgement succeeded.
-- Keep one active archive writer per assistant namespace. Run one owning process per cron file; multiple in-process `CronJobStore` instances are safe because they share the path lock, but do not add cross-process writers without storage-level coordination.
-- Treat a checkpoint that lacks archive acknowledgement as repairable incomplete history. Preserve the checkpoint-first ordering and let an archive failure surface for retry.
-- Plan remote checkpoint identity explicitly. Talon namespaces archive data by assistant but does not namespace remote checkpoint threads or migrate checkpoint data when its URI changes.
-- Expect reset and selected deletion to be retryable but potentially partial. Stop active chat work before a full reset; do not conflate chat-history erasure with cron-job deletion.
-- Focus regression tests on backend selection, plugin cleanup and credential-safe checkpointer failures; checkpoint versus archive failure ordering and cancellation; scope reassignment and scoped deletion; redo-journal recovery; scan limits; scheduled read-only history and successful-delivery recording; and overlapping cron mutations across store instances in one process.
-
-See [Runtime behavior](/openwiki/architecture/runtime-behavior.md), [Talon scheduling](/openwiki/concepts/talon-scheduling.md), [Talon integration](/openwiki/integrations/talon.md), and [Security](/openwiki/operations/security.md).
+See also [Code agent architecture](/openwiki/architecture/code-agent.md), [Context management](/openwiki/concepts/context-management.md), [ACP](/openwiki/integrations/acp.md), [Talon](/openwiki/integrations/talon.md), and [Run a dcode session](/openwiki/workflows/run-dcode-session.md).

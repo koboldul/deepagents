@@ -2,6 +2,24 @@
 
 # Changelog
 
+## [0.1.0](https://github.com/langchain-ai/deepagents/compare/deepagents-acp==0.0.13...deepagents-acp==0.1.0) (2026-11-20)
+
+### ⚠ BREAKING CHANGES
+
+- Requires `agent-client-protocol>=1.0.0,<2.0.0`. ([#7781](https://github.com/langchain-ai/deepagents/pull/7781))
+
+### Bug Fixes
+
+- Fixed a crash when running `dcode --acp` with agent-client-protocol 1.0. ([#7779](https://github.com/langchain-ai/deepagents/pull/7779))
+
+## [0.0.13](https://github.com/langchain-ai/deepagents/compare/deepagents-acp==0.0.12...deepagents-acp==0.0.13) (2026-10-12)
+
+### Bug Fixes
+
+- Shell permissions now apply only to the exact commands authorized. ([#6881](https://github.com/langchain-ai/deepagents/pull/6881))
+- Local context prompts are preserved across compaction. ([#6840](https://github.com/langchain-ai/deepagents/pull/6840))
+- The demo now uses valid Claude 5.5 model IDs. ([#6684](https://github.com/langchain-ai/deepagents/pull/6684))
+
 ## [0.0.12](https://github.com/langchain-ai/deepagents/compare/deepagents-acp==0.0.11...deepagents-acp==0.0.12) (2026-09-18)
 
 ### Bug Fixes

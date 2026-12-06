@@ -127,6 +127,8 @@ def _discord(
 
 
 def _dm(sender: str, text: str, *, channel_id: str | None = None, is_dm: bool = True):
+    # A guild message here mentions the bot inside a thread, so it is a turn and
+    # its replies stay in `channel_id`.
     return _DiscordInboundMessage(
         channel_id=channel_id or (OPERATOR_DM if sender == OPERATOR else STRANGER_DM),
         message_id="m1",
@@ -134,6 +136,8 @@ def _dm(sender: str, text: str, *, channel_id: str | None = None, is_dm: bool = 
         text=text,
         is_dm=is_dm,
         from_self=False,
+        mentioned=not is_dm,
+        parent_id=None if is_dm else "guild-parent",
     )
 
 
@@ -461,6 +465,20 @@ async def test_operator_approves_code_from_any_chat(tmp_path: Path, *, is_dm: bo
     assert [request.text for request in agent.requests] == ["hello agent"]
 
 
+async def test_approval_ignores_lines_after_the_command(tmp_path: Path) -> None:
+    host, gateway, agent, _ = await _host(tmp_path, Clock())
+    await gateway.deliver_message(_dm(STRANGER, "let me in"))
+    code = format_code(_issued_code(gateway))
+
+    footer = "\n*Sent using* <@U0ABFK68KT6|Claude>"
+    await gateway.deliver_message(_dm(OPERATOR, f"/pair approve {code}{footer}"))
+    await gateway.deliver_message(_dm(STRANGER, "hello agent"))
+    await _wait_for_request(agent)
+    await host.stop()
+
+    assert (OPERATOR_DM, f"Paired sender {STRANGER}.") in gateway.sent_text
+
+
 @pytest.mark.parametrize("is_dm", [True, False])
 async def test_non_operator_cannot_approve_and_never_reaches_the_agent(
     tmp_path: Path, *, is_dm: bool
@@ -620,6 +638,32 @@ async def test_revoke_stops_a_scheduled_run_in_progress(tmp_path: Path) -> None:
         f"Revoked sender {STRANGER}. Paused 1 scheduled job(s) they created. "
         "Stopped 1 scheduled run(s) in progress.",
     ) in gateway.sent_text
+
+
+async def test_revoke_withholds_a_finished_scheduled_result_until_reapproval(
+    tmp_path: Path,
+) -> None:
+    host, gateway, _, cron = await _host(tmp_path, Clock())
+    channel = host.channels[0]
+    await gateway.deliver_message(_dm(STRANGER, "let me in"))
+    await gateway.deliver_message(_dm(OPERATOR, f"/pair approve {_issued_code(gateway)}"))
+    job = _job(cron, STRANGER_DM, STRANGER)
+    text = await host.run_scheduled_job(job)
+
+    await gateway.deliver_message(_dm(OPERATOR, f"/pair revoke {STRANGER}"))
+
+    with pytest.raises(ScheduledRunRevokedError):
+        await host.deliver_scheduled_result(channel, job, text)
+    with pytest.raises(ScheduledRunRevokedError):
+        await host.run_scheduled_job(job)
+    assert (STRANGER_DM, text) not in gateway.sent_text
+
+    gateway.sent_text.clear()
+    await gateway.deliver_message(_dm(STRANGER, "let me in"))
+    await gateway.deliver_message(_dm(OPERATOR, f"/pair approve {_issued_code(gateway)}"))
+    await host.deliver_scheduled_result(channel, job, text)
+    await host.stop()
+    assert (STRANGER_DM, text) in gateway.sent_text
 
 
 async def test_scheduled_run_passes_its_creator_to_jobs_it_creates(tmp_path: Path) -> None:

@@ -1,185 +1,188 @@
 ---
-type: workflow
-title: Build and Modify a Deep Agent
-description: Build a Deep Agents graph with an explicit model, concrete filesystem backend, composed middleware, optional binary-content offload, and human approval policy. Validate assembly and the affected filesystem boundary with focused unit tests.
-tags: [deepagents, langgraph, middleware, filesystem, backends, testing]
+type: implementation workflow
+title: Build a Deep Agent
+description: Assemble a Deep Agents graph from SDK options through backend, profile, skills, middleware, permission, and subagent boundaries, then validate its observable behavior with focused tests.
+tags: [deepagents, agent-construction, middleware, backends, skills, permissions, testing]
 verified:
   - by: openwiki/0.4.2
-    at: 2026-10-01T08:06:30.386Z
+    at: 2026-12-01T08:05:31.416Z
 sources:
-  - id: openwiki-source-50173942904153d619b9ae0d
-    resource: repo://libs/deepagents/deepagents/_models.py
-  - id: openwiki-source-f84c83d6fab6028c94be90bc
-    resource: repo://libs/deepagents/deepagents/backends/local_shell.py
+  - id: openwiki-source-b93533cac55718d75277d1cf
+    resource: repo://libs/deepagents/deepagents/_excluded_middleware.py
+  - id: openwiki-source-d4463137befa776cd47750d4
+    resource: repo://libs/deepagents/deepagents/backends/sandbox.py
   - id: openwiki-source-07f9eac13e71bcbdb4e6994b
     resource: repo://libs/deepagents/deepagents/backends/state.py
   - id: openwiki-source-0fc0e47059e4d07e23e50be2
     resource: repo://libs/deepagents/deepagents/graph.py
-  - id: openwiki-source-303a7196a0e1a36cc078621b
-    resource: repo://libs/deepagents/deepagents/middleware/_blob_offload.py
-  - id: openwiki-source-0fb4155c19dd248acd3ffe4f
-    resource: repo://libs/deepagents/deepagents/middleware/_fs_interrupt.py
+  - id: openwiki-source-7a16b9a53a07e882b7305459
+    resource: repo://libs/deepagents/deepagents/middleware/_prompt_caching.py
   - id: openwiki-source-fed4b84a38685f37e58018c5
     resource: repo://libs/deepagents/deepagents/middleware/filesystem.py
+  - id: openwiki-source-66cf9d0832d3cb55bec2b5ed
+    resource: repo://libs/deepagents/deepagents/middleware/skills.py
   - id: openwiki-source-114a1c7a58992fa867a94ef0
     resource: repo://libs/deepagents/deepagents/middleware/subagents.py
   - id: openwiki-source-0f308f1610986e2f3ed6d53c
     resource: repo://libs/deepagents/Makefile
-  - id: openwiki-source-bf922bb2704cfd50154e92e5
-    resource: repo://libs/deepagents/README.md
-  - id: openwiki-source-58bc0b41ad72708cee0fee6e
-    resource: repo://libs/deepagents/tests/unit_tests/middleware/test_blob_offload.py
-  - id: openwiki-source-f913f8fa643e6c2796621ca5
-    resource: repo://libs/deepagents/tests/unit_tests/middleware/test_filesystem_middleware_init.py
+  - id: openwiki-source-e05fd90c9d31b1aafef834ba
+    resource: repo://libs/deepagents/tests/unit_tests/middleware/test_fork_response_format.py
+  - id: openwiki-source-454da083c2cc29febd156c7e
+    resource: repo://libs/deepagents/tests/unit_tests/middleware/test_subagent_middleware_init.py
+  - id: openwiki-source-10e4084b6aa57e5cc82620b3
+    resource: repo://libs/deepagents/tests/unit_tests/test_end_to_end.py
   - id: openwiki-source-6d183faf1a4bc5a5ba451aba
     resource: repo://libs/deepagents/tests/unit_tests/test_graph.py
   - id: openwiki-source-851e3a9c96663d8db5ca3dec
     resource: repo://libs/deepagents/tests/unit_tests/test_permissions.py
-  - id: openwiki-source-23775c3de52f3ab95a13cb8b
-    resource: repo://README.md
-generated: { by: "openwiki/0.4.2", at: "2026-10-01T08:06:30.386Z" }
+  - id: openwiki-source-917b61d56e652536ba962f3a
+    resource: repo://libs/deepagents/tests/unit_tests/test_subagent_refusal.py
+  - id: openwiki-source-ca8183c87e6002c442ee2d62
+    resource: repo://libs/deepagents/tests/unit_tests/test_subagents.py
+generated: { by: "openwiki/0.4.2", at: "2026-12-01T08:05:31.416Z" }
 ---
 
-# Build and Modify a Deep Agent
+# Build a Deep Agent
 
-Use `create_deep_agent` to build the opinionated Deep Agents harness on LangChain's `create_agent` and LangGraph. It returns a compiled graph with filesystem, context-management, planning/summarization, and optional delegation middleware; applications construct it and then call `invoke` or `ainvoke`. See [SDK construction & execution](/openwiki/architecture/sdk-construction-execution.md) for the surrounding ownership model.
+`create_deep_agent` is the integration entry point: it resolves the model and harness profile, binds a backend, turns subagent declarations into tools, constructs the middleware stack, and returns a configured LangGraph application. Treat its inputs as one construction contract—`backend`, `permissions`, `skills`, `subagents`, `middleware`, and profile settings affect the same compiled graph.
 
-## 1. Make the model and storage boundary explicit
+See [SDK construction and execution](/openwiki/architecture/sdk-construction-execution.md), [SDK Middleware Assembly](/openwiki/architecture/middleware-stack.md), [backends](/openwiki/concepts/backends.md), [subagents and skills](/openwiki/concepts/subagents-skills.md), [permissions and HITL](/openwiki/concepts/permissions-hitl.md), and the [testing guide](/openwiki/testing/testing-guide.md).
 
-Pass a tool-calling model explicitly. `model` accepts a `provider:model` string, resolved through `init_chat_model`, or an initialized `BaseChatModel`. Do not rely on `model=None`: its `ChatAnthropic(model_name="claude-sonnet-4-6")` fallback is deprecated and scheduled for removal in `deepagents==1.0.0`.
+## 1. Set the model, backend, and input boundary
 
-Choose one initialized backend instance before exposing file tools. `backend=` is shared by filesystem middleware, skills, memory, summarization, and declarative subagents. It defaults to `StateBackend()`, whose files live in graph state and are checkpointed within a conversation thread; it cannot be used outside graph execution. Seed files in invocation input rather than calling it directly.
+Pass either a `provider:model` string or an initialized `BaseChatModel`; explicit models are resolved before the harness profile is selected. `model=None` still falls back to a default model but is deprecated. For `openai:` strings, the builder uses the Responses API by default; initialize the model yourself to use Chat Completions or change Responses data-retention settings.
+
+With no `backend`, the builder makes a `StateBackend`. Its files live in graph `files` state, so they can persist with a checkpointed thread but do not cross threads, and callers must seed them through graph execution rather than invoking the backend directly.
 
 ```python
 from deepagents import create_deep_agent
-from deepagents.backends import FilesystemBackend
+from deepagents.backends import StateBackend
 
-backend = FilesystemBackend(root_dir="/srv/agent-workspace", virtual_mode=True)
 agent = create_deep_agent(
-    model="openai:gpt-6-astra",
-    backend=backend,
-    tools=[my_custom_tool],
-    system_prompt="You are a research assistant.",
+    model="openai:gpt-5.5",
+    backend=StateBackend(),
+    tools=[my_application_tool],
+    system_prompt="You are a careful research assistant.",
 )
-result = agent.invoke({"messages": "Research LangGraph and write a summary"})
+
+result = agent.invoke(
+    {
+        "messages": [{"role": "user", "content": "Investigate this task."}],
+        "files": {},
+    }
+)
 ```
 
-`FilesystemBackend` grants direct filesystem access, so select its root and deployment environment deliberately. For cross-thread persistence, use `StoreBackend` with an application-specific namespace and pass the associated `store` to the graph; use `CompositeBackend` when paths need different storage owners. Backend factories are no longer accepted: pass `StateBackend()`, `FilesystemBackend(...)`, `CompositeBackend(...)`, or another initialized `BackendProtocol` instance.
+`tools=` is additive. Filesystem tools, and—when the corresponding capabilities are present—`execute` and `task`, remain available unless a profile excludes or a replacement middleware changes them. `execute` only works with a `SandboxBackendProtocol` backend; otherwise its tool returns an error.
 
-`LocalShellBackend` additionally implements `SandboxBackendProtocol`, making `execute` available, but it executes commands directly on the host. Its virtual filesystem root and path policy do not restrict shell commands. Do not use it for untrusted, shared, web/API, or multi-tenant workloads; use a genuinely isolated sandbox implementation for execution. On a backend without `SandboxBackendProtocol`, `execute` returns an error instead of executing.
+A sandbox is an execution capability, not a permission boundary. `BaseSandbox` derives listing, search, paginated reads, writes, and edits from subclass-provided command execution and file transfer; it explicitly assumes a caller already has the shell authority exposed by `execute()`. It can optionally capture large command output into a sandbox file and return a preview. Do not combine broad filesystem permission rules with a direct sandbox backend: permission enforcement for `execute` is not implemented, so construction rejects such rules. A composite backend may use a sandbox default only when every permission pattern is confined to non-sandbox routes.
+
+## 2. Assemble in the order the graph executes
 
 ```mermaid
-sequenceDiagram
-    participant App
-    participant Builder as create_deep_agent
-    participant Stack as Middleware stack
-    participant Graph as LangChain create_agent
-    participant Backend
-    participant Model
-    App->>Builder: model backend tools policy
-    Builder->>Stack: construct ordered middleware
-    Builder->>Graph: model prompt tools middleware config
-    Graph-->>App: compiled graph
-    App->>Graph: invoke messages and state
-    Graph->>Stack: prepare model request
-    Stack->>Model: prompt history and enabled tools
-    alt model requests filesystem tool
-        Model-->>Graph: tool call
-        Graph->>Stack: run tool wrapper
-        Stack->>Backend: filesystem operation
-        Backend-->>Stack: result
-        Stack-->>Graph: tool result or interruption
-    else model finishes
-        Model-->>Graph: final response
-    end
-    Graph-->>App: updated state
+flowchart TD
+    Input["SDK options"] --> Resolve["Resolve model and profile"]
+    Resolve --> Backend["Use supplied backend or StateBackend"]
+    Backend --> Workers["Classify subagents"]
+    Workers --> Sync["Build synchronous task workers"]
+    Workers --> Async["Add remote background workers"]
+    Sync --> Core["Filesystem task notifier summary patch"]
+    Async --> Core
+    Core --> Tail["Profile skills cache memory HITL content refusal"]
+    Tail --> Filter["Apply profile exclusions"]
+    Filter --> Merge["Merge caller middleware"]
+    Merge --> Refilter["Reapply exclusions and tool exclusions"]
+    Refilter --> Compile["create_agent then graph configuration"]
 ```
 
-Caption: Construction selects concrete dependencies; during a run the compiled graph routes filesystem calls through middleware to the selected backend.
+*The builder first prepares workers and the built-in stack, then applies profile filtering and caller extension rules before compiling the graph.*
 
-## 2. Compose the filesystem surface, not just `tools=`
+The main core contains `FilesystemMiddleware`, optional `SubAgentMiddleware`, `_ParentNotifierMiddleware`, summarization, and `PatchToolCallsMiddleware`; `AsyncSubAgentMiddleware` follows when remote specifications exist. The tail contains profile middleware, optional `SkillsMiddleware`, provider prompt-caching middleware, optional memory, optional human approval, unsupported-content handling, and refusal handling. The builder forwards `checkpointer`, `store`, `context_schema`, `response_format`, `cache`, `name`, `debug`, and state schema to `create_agent`, then sets a recursion limit of 9,999.
 
-`tools=` adds application tools; it does not remove built-ins. `FilesystemMiddleware` supplies `ls`, `read_file`, `write_file`, `edit_file`, `delete`, `glob`, `grep`, and, when supported, `execute`. The synchronous `task` tool is supplied only when synchronous subagents exist (normally the auto-added general-purpose subagent). To reduce the filesystem surface, replace the middleware in `middleware=` with the exact tool allowlist; `read_file` must remain present. Unsupported `execute` and `delete` capabilities are filtered by backend capability.
+Middleware passed through `middleware=` is not simply appended. Matching `.name` replaces an assembled middleware in place; a new name is inserted after the core and before the tail. Profile middleware exclusions run both before and after this merge. Exclusions match exact class or exact name and reject protected scaffolding, private names, ambiguity, and unmatched configuration. Tool exclusions run last, so an extension cannot restore an excluded tool.
+
+Provider cache middleware belongs after skills and before memory/HITL. The cache helper always supplies a lazy Anthropic stand-in, and adds Bedrock and Fireworks variants only when their optional integrations are installed. Its class lookup is cached but each built stack receives a fresh instance. `ModelRefusalMiddleware` is after caller middleware, so a caller-provided fallback can recover first; excluding refusal handling leaves the provider response in the graph result.
+
+## 3. Add skills deliberately
+
+Pass `skills` as backend-relative POSIX source paths. A skill is a directory containing `SKILL.md` with YAML frontmatter, and the middleware accesses it only through backend APIs. Sources load in order; a later source with the same skill name wins. `StateBackend` users must include skill files in invocation `files`; a filesystem backend loads from its configured root.
+
+At the start of a thread, `SkillsMiddleware` loads metadata once into private/output-omitted state and adds the skill index to the system prompt. To refresh a changed source, set `skills_metadata` to `None`. To require full instructions on the next model call, add names to `pinned_skills`; the middleware reads each known skill and appends its body without frontmatter as a `HumanMessage`, then clears the pin list. Unknown or unreadable pinned names are skipped.
+
+A skill can list `metadata.include_tools`. Tools given to `SkillsMiddleware` are deliberately not registered globally: reading or pinning a skill discloses its listed tools for that model request and records the disclosure; an undisclosed call remains an invalid tool call. A dynamic resolver must be stable for a name within a thread and async resolvers require `ainvoke`.
+
+`create_deep_agent(skills=...)` places skills after caller and profile middleware so disclosure sees the compacted conversation and the actual selected model, and before prompt caching. General-purpose and forked declarative workers inherit parent skills; a normal declarative worker has no parent skills unless its own specification supplies them. Skills metadata and private disclosure state do not cross a task result boundary.
+
+## 4. Choose the delegation boundary
+
+`subagents` accepts declarative `SubAgent`, pre-built `CompiledSubAgent`, and remote `AsyncSubAgent` forms. The first two are exposed through `task`; remote entries have `graph_id`, are handled by `AsyncSubAgentMiddleware`, and run as background tasks. Unless disabled in the active profile, the builder adds a default synchronous `general-purpose` worker when none has that name. With no synchronous worker, `task` is absent; async workers are independent.
+
+A declarative worker normally runs in isolation with only the delegated description. Experimental `mode="fork"` continues the effective parent conversation and appends the task; nested task calls are refused. Declarative workers inherit parent permission and `interrupt_on` configuration unless their own spec replaces it. Compiled and remote workers retain their own graph configuration.
+
+A task result is a narrow interface, not a parent-state merge. Structured child output is JSON-serialized into the parent `ToolMessage`; otherwise the boundary takes the final non-empty AI text. It removes private/excluded state and attaches a saved child checkpoint namespace as a non-model-visible artifact. Child model refusals become a task-result notice, while other failures still propagate.
+
+Forked workers do not inherit the parent `response_format`. Give the child a format if it must produce structured output. `SUBAGENT_RESPONSE_FORMAT_CONFIG_KEY` dynamically overrides a declarative child's format for one call, but cannot apply to an already compiled worker.
+
+## 5. Define filesystem policy and approval separately
+
+`FilesystemPermission` rules describe filesystem middleware operations, not raw backend authority. They are first-match rules over `read` and `write`, with `allow`, `deny`, and `interrupt` modes; unmatched calls allow. Patterns must be absolute and cannot contain traversal components. On a real filesystem, a denied resolved symlink target also blocks access. Direct backend calls are outside this middleware enforcement.
+
+An interrupt-mode rule produces path-aware `HumanInTheLoopMiddleware` configuration, and an explicit `interrupt_on` also installs HITL. User entries win for the same tool. Use a checkpointer when an approval must survive pause and resume. Keep the defenses distinct:
+
+- the backend owns storage and optional shell execution;
+- `FilesystemMiddleware` gates its filesystem tools; and
+- HITL pauses selected tool calls for review.
+
+Deletion is stricter than ordinary path operations. A recursive delete is refused without changes when it overlaps any denied write subtree; a confirmed plain-file delete follows ordinary first-match ordering. Generated bulk approval predicates conservatively interrupt pathless calls, current-directory aliases, overlapping protected subtrees, absolute glob patterns, and relative globs that climb outward.
 
 ```python
-from deepagents import create_deep_agent
-from deepagents.backends import FilesystemBackend
-from deepagents.middleware.filesystem import FilesystemMiddleware
+from deepagents.middleware.filesystem import FilesystemPermission
 
-backend = FilesystemBackend(root_dir="/srv/agent-workspace", virtual_mode=True)
-files = FilesystemMiddleware(
-    backend=backend,
-    tools=["read_file", "glob", "grep"],
-    grep_max_count=200,
-)
+permissions = [
+    FilesystemPermission(operations=["read", "write"], paths=["/workspace/**"], mode="allow"),
+    FilesystemPermission(operations=["read", "write"], paths=["/secrets/**"], mode="interrupt"),
+    FilesystemPermission(operations=["write"], paths=["/**"], mode="deny"),
+]
+
 agent = create_deep_agent(
-    model="openai:gpt-6-astra",
+    model=model,
     backend=backend,
-    middleware=[files],  # replaces the base middleware with the same name
+    permissions=permissions,
+    interrupt_on={"execute": True},
+    checkpointer=checkpointer,
 )
 ```
 
-Use the same backend instance in the replacement. A custom middleware with the same `.name` replaces its built-in entry in place; a new middleware is inserted after the core stack and before the tail. The normal core is optional skills, filesystem, optional synchronous subagents, summarization, patch-tool-calls, and optional asynchronous subagents. The tail includes profile middleware, tool exclusion, provider prompt caching, optional memory and HITL, then unsupported-content handling. Protected filesystem and synchronous-subagent scaffolding cannot be excluded by a harness profile.
+## 6. Validate the changed contract
 
-Large textual tool and human-message results have separate eviction controls (`tool_token_limit_before_evict` and `human_message_token_limit_before_evict`); they write a result to the backend and leave a preview/reference. Keep the default grep cap or set a deliberate per-call/default limit to bound context and memory use.
+Use fake-model end-to-end tests to verify an actual tool loop: scripted model calls should produce expected `ToolMessage` output and final AI response. `test_end_to_end.py` covers default construction, tool binding, filesystem operations, main-agent metadata, and permission behavior across agent invocation. Keep focused suites close to the changed boundary.
 
-## 3. Optionally offload binary `read_file` content
-
-Set `offload_binary_content=True` on the `FilesystemMiddleware` only when the backend's artifacts path is durable outside checkpointed state—typically a sandbox or filesystem-backed route. It applies only to `read_file` binary results and inline human-message media, not arbitrary custom-tool results.
-
-```python
-from deepagents import create_deep_agent
-from deepagents.backends import FilesystemBackend
-from deepagents.middleware.filesystem import FilesystemMiddleware
-
-backend = FilesystemBackend(root_dir="/srv/agent-workspace", virtual_mode=True)
-agent = create_deep_agent(
-    model="openai:gpt-6-astra",
-    backend=backend,
-    middleware=[
-        FilesystemMiddleware(backend=backend, offload_binary_content=True),
-    ],
-)
-```
-
-The middleware uploads each base64 payload under `blobs/<sha256>` beneath the backend artifacts root and replaces checkpointed message content with a `deepagents_blob` digest reference. Before a model request it rehydrates references from an untracked per-run payload cache or the backend. Downloads are accepted only if their SHA-256 matches the reference. A missing, malformed, tampered, or unavailable blob becomes a text notice; an upload exception leaves the original payload inline, preserving model visibility rather than failing the tool result.
-
-This is best-effort context/checkpoint reduction, not data protection. It is automatically disabled with a warning when the `blobs/` route resolves to `StateBackend`, because that would still checkpoint the binary. Human media submitted after the last model response is replaced on the next model call, so its original input write remains in checkpoint history.
-
-## 4. Set prompts, delegation, and state at their owners
-
-The final authored prompt is caller `USER` followed by the active harness profile `BASE` and `SUFFIX`. A `SystemMessage` preserves its existing content blocks, including cache-control blocks. Profiles also supply model-specific middleware, tool-description overrides, exclusions, and general-purpose-subagent behavior, so assert the selected profile's final tool and middleware shape when changing model/provider configuration.
-
-`subagents=` accepts declarative `SubAgent`, precompiled `CompiledSubAgent`, and remote `AsyncSubAgent` forms. Declarative and compiled forms are called through `task`; remote specs identified by `graph_id` use async-subagent middleware and return tracked background task identity. Declarative subagents inherit application tools and parent permissions/interrupt policy unless their specification replaces them. Disable the profile's general-purpose subagent and provide no synchronous subagents to remove `task`.
-
-Prefer middleware-owned state. If a graph-wide `state_schema` is necessary, subclass `DeepAgentState` so the `messages` `DeltaChannel` reducer is retained. `checkpointer`, `store`, `context_schema`, `response_format`, `cache`, `name`, and `debug` are forwarded to `create_agent`; in particular, use a checkpointer when an interrupted run must be resumed. The compiled graph uses `recursion_limit=9_999`, which permits long tool loops but is not a termination or security control.
-
-## 5. Apply filesystem policy and approval separately
-
-`FilesystemPermission` rules are first-match rules over read/write operations and paths: `allow`, `deny`, or `interrupt`; unmatched calls are allowed. They are enforced at built-in filesystem tool boundaries, not on direct backend calls. Declarative subagents inherit parent rules unless they define replacement rules.
-
-Pass `interrupt_on` for named tool approvals, or use interrupt-mode filesystem permissions. The builder derives path-aware HITL predicates from interrupt rules, merges them with explicit configuration, and lets explicit entries win for the same tool. Bulk operations interrupt conservatively when their scope could overlap a protected path. Passing either source installs `HumanInTheLoopMiddleware`; a checkpointer is required to persist and resume approval interrupts.
-
-Do not combine unscoped filesystem permissions with a backend that provides command execution: middleware rejects this configuration because execute-tool permissions are not implemented. More fundamentally, filesystem policy is not a sandbox and cannot constrain `LocalShellBackend` shell access.
-
-## 6. Validate the nearest seam, then the assembled loop
-
-Run focused tests from `libs/deepagents` after a filesystem or assembly change:
+| Change | Focused test |
+|---|---|
+| Builder options, stack order, profile exclusions, prompt cache, and skills placement | `tests/unit_tests/test_graph.py` |
+| Basic tool-loop construction, end-to-end permission behavior, routed sandbox permissions, and graph structure | `tests/unit_tests/test_end_to_end.py` |
+| Rule validation, first-match checks, symlink protection, recursive deletion, and generated HITL predicates | `tests/unit_tests/test_permissions.py` |
+| Sandbox-derived filesystem behavior and output offload | `tests/unit_tests/backends/test_sandbox_backend.py` and `tests/unit_tests/test_local_sandbox_operations.py` |
+| Skill parsing/loading, pinning, and gated tool disclosure | `tests/unit_tests/middleware/test_skills_middleware.py`, `test_pinned_skills.py`, and `test_skill_tools.py` |
+| Task routing, state isolation, result extraction, and child refusals | `tests/unit_tests/test_subagents.py` and `tests/unit_tests/test_subagent_refusal.py` |
 
 ```bash
-uv run --group test pytest -vvv --disable-socket --allow-unix-socket tests/unit_tests/middleware/test_filesystem_middleware_init.py
-uv run --group test pytest -vvv --disable-socket --allow-unix-socket tests/unit_tests/middleware/test_blob_offload.py
-uv run --group test pytest -vvv --disable-socket --allow-unix-socket tests/unit_tests/test_graph.py
-uv run --group test pytest -vvv --disable-socket --allow-unix-socket tests/unit_tests/test_permissions.py
+cd libs/deepagents
+uv sync --all-groups
+make test TEST_FILE=tests/unit_tests/test_end_to_end.py
+make test TEST_FILE=tests/unit_tests/test_permissions.py
+make test TEST_FILE=tests/unit_tests/test_graph.py
+make test TEST_FILE=tests/unit_tests/test_subagents.py
+make lint
 ```
 
-The initialization suite verifies state-channel contribution, nested composite detection, backend-instance validation, and tool description overrides. The blob suite verifies that only `read_file` content is offloaded, command message updates are handled, tampered or malformed references degrade safely, and upload failure keeps media inline. `test_graph.py` exercises profile and stack assembly; `test_permissions.py` covers filesystem policy and HITL behavior. Use the scripted end-to-end suite for a changed multi-step tool loop. `make test` runs the unit suite through `uv` with socket access disabled except Unix sockets. See the [testing guide](/openwiki/testing/testing-guide.md).
+`make test` uses `uv`'s test dependency group, parallel pytest, coverage, and socket restrictions. `make lint` runs Ruff checking, formatting verification, and `ty`.
 
 ## Safe-change checklist
 
-1. Instantiate and share a concrete backend; document its persistence and execution boundary.
-2. Replace `FilesystemMiddleware` to narrow file tools; do not assume `tools=` removes built-ins.
-3. Enable binary offload only when `blobs/` routes outside `StateBackend`, and test missing/tampered/upload-failure behavior.
-4. Treat filesystem permissions, HITL, and sandbox isolation as distinct controls.
-5. Preserve `DeepAgentState` message reduction when extending graph state.
-6. Assert middleware/tool composition and execute the affected tool loop with a fake model.
+1. Specify the model and backend, and document expected file lifetime and shell authority.
+2. Inspect the final middleware order; preserve filesystem and task scaffolding and keep prompt mutations ahead of caching.
+3. For skills, seed sources in the selected backend, decide refresh semantics, and test whether a tool should be globally bound or progressively disclosed.
+4. Choose isolated, forked, compiled, or remote delegation explicitly; test context, response format, state ownership, and task-result extraction.
+5. Treat permissions, HITL, and sandbox execution as separate controls. Do not use broad permission rules with direct sandbox execution.
+6. Run the narrow end-to-end, permission, graph, skill, and subagent suites before linting.

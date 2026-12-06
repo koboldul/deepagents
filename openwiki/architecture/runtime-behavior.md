@@ -1,152 +1,141 @@
 ---
 type: runtime architecture
-title: Talon Runtime and Host Behavior
-description: Control flow and isolation rules for Talon's agent turns, host delivery lifecycle, approvals and OAuth routing, background work, scheduled execution, history, retries, and shutdown.
-tags: [talon, runtime, lifecycle, approvals, authorization, scheduling, persistence]
+title: Runtime Behavior
+description: Cross-package lifecycle for Deep Agents construction and Talon turns, including filesystem and agent attachments, background work, channel settlement, persistence, and failure containment.
+tags: [talon, runtime, deepagents, subagents, filesystem, delivery, approvals]
 sources:
-  - id: openwiki-source-995d5d95882808a64071f617
-    resource: repo://libs/talon/deepagents_talon/archive_saver.py
-  - id: openwiki-source-8763dd662d69eb266f3bcaf0
-    resource: repo://libs/talon/deepagents_talon/authorization.py
+  - id: openwiki-source-0fc0e47059e4d07e23e50be2
+    resource: repo://libs/deepagents/deepagents/graph.py
+  - id: openwiki-source-fed4b84a38685f37e58018c5
+    resource: repo://libs/deepagents/deepagents/middleware/filesystem.py
   - id: openwiki-source-cd45145a8c3a51b52eab3c2b
     resource: repo://libs/talon/deepagents_talon/background.py
-  - id: openwiki-source-0ad7ce4799b63dc215741642
-    resource: repo://libs/talon/deepagents_talon/channels/base.py
-  - id: openwiki-source-4b1e381713dec742c675816b
-    resource: repo://libs/talon/deepagents_talon/context_doctor.py
-  - id: openwiki-source-f55101eb12af3c6ae9b9d823
-    resource: repo://libs/talon/deepagents_talon/cron/jobs.py
-  - id: openwiki-source-363e56d368aecc6ab73d3e2f
-    resource: repo://libs/talon/deepagents_talon/cron/scheduler.py
-  - id: openwiki-source-ef047a301ffca1d2f8ab2c87
-    resource: repo://libs/talon/deepagents_talon/cron/tools.py
+  - id: openwiki-source-fd3cc27f279ed4fb8aaca360
+    resource: repo://libs/talon/deepagents_talon/file_sending.py
+  - id: openwiki-source-cbf86ab9c145113d54045954
+    resource: repo://libs/talon/deepagents_talon/hooks.py
   - id: openwiki-source-6801a88de6305bc8cbdd259f
     resource: repo://libs/talon/deepagents_talon/host.py
-  - id: openwiki-source-5b9a69640ff3d94216c614ce
-    resource: repo://libs/talon/deepagents_talon/messaging.py
-  - id: openwiki-source-f04ce33d1db21a61b1e6e8b3
-    resource: repo://libs/talon/deepagents_talon/model_selection.py
   - id: openwiki-source-665a21e2fbd09a89d3f13ac0
     resource: repo://libs/talon/deepagents_talon/runtime.py
-  - id: openwiki-source-267468fe937003d4716fe6c2
-    resource: repo://libs/talon/deepagents_talon/tool_approvals.py
+  - id: openwiki-source-2d1f686d24d8182f60108ae7
+    resource: repo://libs/talon/deepagents_talon/subagents.py
   - id: openwiki-source-a69daa62c9a3eb9a49f09bf9
     resource: repo://libs/talon/tests/test_host.py
-  - id: openwiki-source-4d6726e17c8a0c78539a7d33
-    resource: repo://libs/talon/tests/test_runtime.py
-  - id: openwiki-source-1e472b2d67bd29dc25c17e85
-    resource: repo://libs/talon/tests/unit_tests/test_context_doctor.py
-  - id: openwiki-source-1698129adea358c8813da5a5
-    resource: repo://libs/talon/tests/unit_tests/test_messaging.py
-  - id: openwiki-source-817808ec0e85107297729a56
-    resource: repo://libs/talon/tests/unit_tests/test_model_selection.py
-  - id: openwiki-source-f2859f71853cf2cbdb40aaa3
-    resource: repo://libs/talon/tests/unit_tests/test_scheduled_history.py
-generated: { by: "openwiki/0.4.2", at: "2026-10-01T08:06:30.386Z" }
+  - id: openwiki-source-82dab853903c3a574614fd1e
+    resource: repo://libs/talon/tests/unit_tests/test_background.py
+  - id: openwiki-source-a4cc4beb110c42a169caf195
+    resource: repo://libs/talon/tests/unit_tests/test_research_subagents.py
+verified:
+  - by: openwiki/0.4.2
+    at: 2026-12-03T08:05:09.116Z
+generated: { by: "openwiki/0.4.2", at: "2026-12-03T08:05:09.116Z" }
 ---
 
-# Talon Runtime and Host Behavior
+# Runtime Behavior
 
-> **Experimental boundary:** Talon is experimental and subject to change or removal. It is **not** a production or multi-tenant security boundary. Its host-side admission, authority, and delivery checks reduce accidental capability transfer, but operators must still deploy it only in an environment appropriate for the tools, credentials, models, and channels configured.
+> **Experimental:** Talon is an experimental runtime and can change or be removed. In particular, a worker finishing, a main-agent turn completing, and a channel delivery succeeding are separate milestones.
 
-`DeepAgentRuntime` owns graph construction, checkpoints, turn-local context, and agent execution. `TalonHost` owns managed startup and shutdown, channel dispatch, per-conversation serialization and replacement, host-confirmed delivery, background follow-ups, and scheduled dispatch. This division keeps a running turn on its captured graph, approval policy, and model even as later configuration changes take effect. See [Permissions and Human-in-the-Loop](/openwiki/concepts/permissions-hitl.md), [State Persistence](/openwiki/concepts/state-persistence.md), [Talon channel admission](/openwiki/concepts/talon-channel-admission.md), and [Talon scheduling](/openwiki/concepts/talon-scheduling.md).
+Talon's host owns channel interaction, admission, and the final delivery decision. `DeepAgentRuntime` owns construction and invocation of the graph; its process-local `BackgroundSubagents` middleware owns detached job and result state. This division is the basis for safe retries: runtime acknowledgement means that a graph processed a result, not that a recipient received it. See [Architecture Overview](/openwiki/architecture/overview.md), [SDK Construction and Execution](/openwiki/architecture/sdk-construction-execution.md), [Subagents and Skills](/openwiki/concepts/subagents-skills.md), [Talon Channel Admission](/openwiki/concepts/talon-channel-admission.md), and [Talon History Storage](/openwiki/concepts/talon-history-storage.md).
 
-## Host lifecycle and interactive turns
+## Graph construction, filesystem, and attachments
 
-The host starts the runtime, binds each channel's message handler (and reaction handler where available), starts channels, and then starts the scheduler. Partial startup is unwound in reverse order. Stop cancels the background dispatcher and in-flight work, stops channels and the scheduler, then stops the runtime; failure in an individual component is logged without preventing the remaining cleanup.
+`create_deep_agent()` is the Deep Agents assembly boundary. It binds one backend to middleware that consumes it, builds a graph with a `DeepAgentState` message channel designed to reduce checkpoint growth, and combines the filesystem, subagent, summarization, tool-call repair, and optional async-subagent layers with caller middleware and the profile tail. A checkpointer is passed through to the compiled graph. The selected backend is therefore the common file namespace for filesystem tools, tools that write artifacts, and Talon's `send_file` capability.
 
-For each inbound message, the host derives a provider-qualified conversation root and history scope, then takes the history and conversation locks. `/help` is answered before locking. Inside the locks, host commands, pending tool-approval replies, and pending OAuth authorization responses are handled before ordinary model input can replace a turn. Channel adapters enforce their exposure/admission policy before calling the host; open exposure requires explicit acknowledgement because arbitrary senders could otherwise trigger the agent.
+`FilesystemMiddleware` supplies `ls`, `read_file`, `write_file`, `edit_file`, `delete`, `glob`, and `grep`; it exposes `execute` only when the backend supports sandbox execution. Large tool results are offloaded to the backend instead of filling context. Talon configures its filesystem middleware to offload binary content unless the backend is a `StateBackend`, because storing those blobs in state would defeat the offload. Filesystem permissions, when configured in Deep Agents, are enforced at the middleware tools rather than at direct backend calls.
+
+At `start()`, Talon resolves subagent definitions, ensures an approval snapshot, and creates its graph. Building the graph resolves local tool names against the current catalog, prepares fresh local child agents, configures background handling, and records a safe attachment inventory. `get_agent_tools` exposes that inventory and whether saved configuration is inactive; it intentionally omits credentials and prompt bodies. Talon rejects `fork` subagents: its local roles run with fresh context. Reloading validated subagent or runtime-tool configuration creates a replacement graph for subsequent turns; active turns and workers retain their original graph and capabilities.
+
+## Turn construction and request context
+
+At every `invoke()`, Talon refreshes runtime tools. Under a tool lock it compares approvals with the active snapshot and rebuilds the graph if they changed. The request conversation ID becomes LangGraph's `thread_id`; when the checkpointer is a `ConversationSaver`, the invocation protects that conversation session while it runs.
+
+The invocation binds request-only state: selected model and effort, approval-operator eligibility, authorization and breakout handlers, cron origin, pending-result tracking, progress and question handlers, file delivery, history scope, and hooks. An operator flag is effective only for an attended, non-cron, non-background-delivery turn, so a synthetic result-delivery turn cannot inherit the initiating user's authority.
+
+Hooks are likewise turn-scoped. Talon loads a trusted assistant hook snapshot rather than workspace hooks, records committed messages before hook fulfilment, validates snapshot, thread, and prompt identities on an interrupt, and resolves hook interrupts before remaining tool approvals. Child agents have distinct hook identities and transcripts while using the turn snapshot.
 
 ```mermaid
 sequenceDiagram
-    participant Channel
-    participant Host as TalonHost
+    participant Host as Talon host
     participant Runtime as DeepAgentRuntime
-    participant Graph
-    Channel->>Host: inbound message
-    Host->>Host: intercept command or pending response
-    Host->>Host: cancel and repair replaced turn
-    Host->>Runtime: invoke request
-    Runtime->>Runtime: capture graph policy and model
-    Runtime->>Graph: invoke or resume
-    Graph-->>Runtime: final text or interrupt
-    Runtime-->>Host: agent result
-    Host->>Channel: deliver reply
-    Host->>Runtime: record confirmed delivery
+    participant Graph as Deep Agents graph
+    participant Background as BackgroundSubagents
+    participant Channel as Channel adapter
+    Host->>Runtime: AgentRequest with conversation ID
+    Runtime->>Runtime: Refresh tools and approval snapshot
+    Runtime->>Background: Read pending owner results
+    Runtime->>Graph: Invoke with thread ID and scoped context
+    Graph-->>Runtime: Final text
+    Runtime->>Background: Acknowledge consumed result IDs
+    Runtime-->>Host: AgentResult with result IDs
+    Host->>Channel: Send final reply
+    alt confirmed send
+        Host->>Runtime: Record delivered reply
+    else superseded or cancelled
+        Host->>Background: Requeue returned result IDs
+    end
 ```
 
-This sequence distinguishes completed model work from a reply the host has confirmed as delivered.
+*The turn flow separates graph processing and result acknowledgement from host-confirmed channel delivery.*
 
-Interactive model turns are serialized by conversation root. A normal incoming message supersedes an active turn: the host increments the generation, cancels the old task, repairs its graph thread, and starts the replacement. If bounded cancellation/recovery does not settle, the conversation is blocked until restart rather than allowing concurrent use of one graph thread. Before delivery the host reacquires the lock and checks the captured generation and thread identity, which prevents stale replies and progress from being emitted.
+## Interrupts, retries, and persistence
 
-## Runtime assembly, persistence, and reload isolation
+The graph contains both human-in-the-loop and hook middleware; reverse `after_model` ordering makes hooks resolve first. Talon resumes hook interrupts, batches the remaining approval interrupts, audits the resolution, and enforces an approval-round limit. Cron runs and requests without an approval handler auto-deny gated calls rather than leaving an interrupt without an operator.
 
-`DeepAgentRuntime.start()` resolves subagents, materializes the tool-approval snapshot, and compiles the graph. Graph assembly supplies the resolved model and subagents, built-in and runtime tools, approval-management tools and their `interrupt_on` policy, backend, prompt, skills, memory, middleware, task/background middleware, and checkpointer. The default is `InMemorySaver`, so same-process requests sharing a conversation `thread_id` share graph state.
+Talon retries retryable graph failures by making another asynchronous invocation, with exponential backoff of 1, 2, 4 seconds and a ten-second cap. Cancellation propagates. An empty response causes continuation nudges and then a forced-summary prompt, each as a new graph invocation. Consequently, wrappers around concurrent tool work must contain timeout and ordinary failures when replaying a full graph could relaunch sibling work.
 
-`ConversationSaver` is the archival checkpointer option. It serializes checkpoint/archive writes, writes the checkpoint before committed archive revisions, and waits for both writes to settle if cancelled. Final assistant text is different state: it becomes semantic history only after the host receives a successful channel-delivery result.
+Before a graph request, pending background results are injected as keyed synthetic user messages, followed by the actual request content. If a turn fails, offered results count toward a delivery limit; cancellation does not count. On successful completion, the runtime acknowledges the IDs it offered and returns them in `AgentResult.background_results`. The host alone can reverse that acknowledgement if the reply is discarded. `record_delivered_reply()` adds non-empty final text to semantic history only after the host confirms sending it.
 
-The default shell backend uses a fixed safe `PATH`, an allowlisted and scrubbed child environment that excludes loader-hijack and credential-like keys, and an artifacts directory created and enforced with mode `0700`. This hardens the default local execution environment; it does not replace approval controls or make Talon a security boundary.
+## Attended delegation: detached and owner-scoped
 
-Before an invocation, runtime tools may refresh. MCP and subagent reloads build and validate a replacement graph before assigning it under `_tools_lock`; a failure leaves the earlier graph usable. While holding the lock, `invoke()` captures the graph and approval snapshot in context variables, then releases the lock before graph work. Thus a running request is isolated from a later reload or approval-file change; inspection reports saved changes as inactive for work that retains prior capabilities.
+For attended conversations, `task` and `start_async_task` are intercepted, return a task ID immediately, and run in a process-local job table. A non-empty calling `thread_id` is required. Jobs, worker handles, results, and counters are not checkpoint state and do not survive a restart. Configured copies share the active-worker ceiling; a full running limit or job table refuses a launch rather than queueing it.
 
-Cancellation recovery reads the latest checkpoint, repairs dangling assistant tool calls with `PatchToolCallsMiddleware`, and appends an interruption marker. At shutdown the runtime first cancels background workers. If workers outlive their cancellation wait, it refuses to close graph/checkpoint resources they could still write and raises for the host to contain as a component-stop failure.
+Each worker has a fresh task thread ID, recursion limit 500, and copied task state. It is marked as a subagent, cannot delegate again, clears approval-operator and authorization handling, and converts approval interrupts to safe result text. Timeout and ordinary failures become bounded, sanitized results; cancellation marks the job cancelled without a result. A remote asynchronous target streams with `on_disconnect="cancel"`.
 
-## Invocation behavior, retries, and progress
+Management tools enforce the same owner boundary: only the owning conversation can list, inspect, message, or cancel a job. Guidance is available only to Talon-built local workers and is queued for their next model step, never used to interrupt an active model or tool call. An external producer may also queue already-final text through `deliver`; it follows the same pending, acknowledgement, and requeue lifecycle.
 
-Each graph call uses the request conversation ID as LangGraph `thread_id` and the configured recursion limit. Whole graph payload invocations retry only classified transient connection, timeout, status, parsing, context-limit, or message-marker failures, with capped exponential backoff. Cancellation and unclassified/terminal errors propagate. Separately, an empty final text causes a bounded set of continuation nudges and finally a forced-summary prompt.
+## Scheduled delegation runs inline
 
-The graph includes `ProgressMessages` and the `send_message` tool. Before a main-agent tool call, visible nonblank narration is forwarded to the request-local progress handler unless the model explicitly calls `send_message`; subagent narration is not forwarded. `send_message` rejects blank content and has no destination outside a host-bound request. It catches transport exceptions and returns a generic status to model context rather than transport details.
+A `trigger: "cron"` turn has no interactive audience and no later delivery turn. Its `task` and `start_async_task` calls therefore run inline and return their result to the calling graph instead of creating a job. Nested delegation remains blocked. A later chat `background_delivery` turn is not cron and continues to detach work.
 
-The host binds progress delivery to the originating chat and makes it inactive once the turn is superseded, complete, or terminally authorized. Progress uses `send_with_retry`, as do final replies, commands, and scheduled deliveries. That helper converts transport exceptions to failed `SendResult` values and retries retryable/recognized network failures twice with exponential delay, so a send failure does not crash the host loop.
+A distinct semaphore bounds scheduled inline fan-out. Calls wait for a slot before their timeout starts, so queue time does not consume execution budget. The default inline timeout is ten minutes, and `DEEPAGENTS_TALON_INLINE_SUBAGENT_TIMEOUT` accepts a positive integer number of seconds. The wrapper catches ordinary errors and timeouts as sanitized error `ToolMessage` values, preventing a whole-graph retry from relaunching sibling calls. `DEEPAGENTS_TALON_MAX_BACKGROUND_TASKS` is the positive attended-worker limit and defaults to four.
 
-## Approval and OAuth authorization routing
+## Background-result delivery and settlement
 
-Tool approval policy is a bounded, non-symlink regular JSON document with validated exact tool names and byte-revision compare-and-swap updates. An `ApprovalSnapshot` freezes a request's policy and compiles interrupts only for enabled names, so an edit applies on a later invocation. The runtime batches interrupts, audits action names/counts rather than arguments, resumes aligned decisions, and limits approval rounds.
-
-An attended channel request receives host approval and authorization handlers. Cron, background-delivery, and detached worker execution do not: the runtime clears approval-operator authority for unattended work, and protected interrupts without an eligible handler are rejected rather than held for a human.
-
-OAuth/MCP authorization is also host-mediated and outside model context. A request-local handler receives typed events for an authorization URL, callback request, device code, completion, or failure. The host binds a flow to the MCP server/invocation expiry **and** the provider, channel conversation, and sender that initiated it. It delivers browser or device instructions directly, accepts a pasted callback only from that bound sender/location before expiry, and otherwise intercepts the message with a safe reminder or rejection rather than passing it to the agent. A terminal completion notice can intentionally suppress the redundant model reply. The host clears pending flows when the turn finishes or is cancelled.
-
-## Background subagents and result follow-up
-
-For ordinary channel turns, `task` and `start_async_task` create bounded, in-memory jobs associated with the owner thread. Jobs use separate task thread IDs, cannot delegate recursively, clear approval-operator and authorization-handler context, produce bounded/sanitized output, and have a one-hour timeout. Completed output is injected as data into an owner follow-up turn; it is not sent directly to the channel.
-
-The host scans for results once per second and starts an unattended follow-up only when the owner is still current, idle, and unlocked. It spaces repeated attempts with capped exponential delay. Runtime acknowledgement occurs only after the main agent completes the consuming turn, but result IDs travel in `AgentResult` because only the host knows whether the user saw that turn's reply. If a consuming turn is superseded or cancelled before delivery, the host requeues those IDs; intentionally suppressed output remains acknowledged. Failed consumption increments a bounded delivery count, after which the result is dropped rather than retried forever.
-
-## Scheduled execution and history scope
-
-Cron jobs persist their origin, prompt, parsed minute-granularity schedule, repeat/run state, optional expiry, delivery target, and claim state. Job-management tools are scoped to the current `CronOrigin`, preventing one conversation from administering another's jobs. The scheduler sweeps finished records, claims a due occurrence by advancing `next_run_at` before execution, records its outcome, suppresses `[SILENT]` delivery, and logs tick failures while continuing. A run beyond the `until` grace expires instead of being delivered late; finished records are retained only for error or unresolved-claim retention before later pruning.
+The host polls background owners and starts a synthetic `background_delivery` turn only when the conversation has no active turn, is not blocked, has a route, and has pending results. Follow-up turns do not receive interactive approval or authorization handlers. Repeated dispatch attempts are spaced with capped exponential delay; results that a main graph repeatedly fails to process are dropped after the delivery limit.
 
 ```mermaid
 flowchart TD
-    Scan["Ticker scans jobs"] --> Sweep["Sweep finished records"]
-    Sweep --> Claim["Claim due occurrence"]
-    Claim -->|"not due or expired"| Continue["Continue tick"]
-    Claim --> Run["Run scheduled graph thread"]
-    Run -->|"timeout"| Repair["Recover interrupted thread"]
-    Repair --> Failure["Record error"]
-    Run -->|"failure"| Failure
-    Run -->|"silent"| Success["Record success"]
-    Run -->|"text"| Deliver["Deliver to origin"]
-    Deliver --> Success
-    Success --> Continue
-    Failure --> Continue
+    Ready["Completed result for an owner"] --> Eligible["Host checks route, idle state, and block status"]
+    Eligible -->|not eligible| Waiting["Leave result pending"]
+    Eligible -->|eligible| Followup["Run background delivery turn"]
+    Followup -->|main graph fails| Failed["Count processing failure"]
+    Failed -->|under limit| Waiting
+    Failed -->|limit reached| Dropped["Drop result"]
+    Followup -->|main graph succeeds| Ack["Acknowledge consumed IDs"]
+    Ack --> Settle["Validate turn generation and send reply"]
+    Settle -->|confirmed send| History["Archive non-empty reply"]
+    Settle -->|superseded or cancelled| Requeue["Requeue exactly returned IDs"]
 ```
 
-This flow shows that the occurrence is claimed before agent work, while success for textual output follows channel delivery.
+*Completed work remains pending until a main graph processes it; acknowledgement is reversed if the corresponding reply is lost before delivery.*
 
-A scheduled run uses a dedicated `<job-id>:talon-cron` thread and holds its conversation lock for the entire run. Its host timeout repairs the interrupted thread before reporting timeout. It receives neither approval nor authorization handler. Delegations run inline—rather than leaving detachable work for a later chat turn—with no recursion, a separate queued concurrency limit, bounded timeout, sanitized failure result, and output clamp.
+A stale generation, cancellation while settling, or a discarded candidate reply requeues precisely the IDs carried by that `AgentResult`. Deliberate suppression, such as terminal authorization or a silent scheduled run, keeps them acknowledged. Requeueing skips cancelled, unknown, or pruned jobs, avoiding resurrection of work deliberately stopped or already settled.
 
-A scheduled request receives trusted origin-history scope only when persistent history is enabled and an origin channel is reachable. It may read that scope, but its cron-thread archive session is read-only: it is not indexed as a conversation entry and cannot delete conversations. After successful non-silent delivery, the host records the reply under the origin history chat. `deliver_to` can choose the origin thread or parent/top-level channel for channel adapters that support threads; it does not alter history scope.
+## Scoped `send_file` capability
 
-## Model selection and diagnostics
+The runtime installs `send_file` over the agent's filesystem backend and binds the host file handler only for the current invocation. The tool reads one file within a configured byte limit, derives a sanitized display name, and sends only to the chat that originated the turn. It has no destination parameter, declines runs with no receiver, and rejects subagent calls; a child reports a path to its main agent instead. Backend and channel failures become tool text, while transport detail is not exposed to the model.
 
-`/model` persists a non-default selection under a global key and attaches it to later interactive requests across chats; only an operator can switch/reset it. The setting survives `/new` and restart, while a running `_Turn` keeps its captured selection. The runtime discovers catalog models only from credentialed providers plus the startup default, exact-validates selection, builds/caches selected models lazily, and falls back to the default for a turn if a saved selection becomes unavailable.
+The host file handler verifies that the turn is still active and reaches its originating chat. It stages every outbound file in a fresh private directory under Talon's outbound-media root, writes it with exclusive no-follow permissions, sends it through the channel adapter with retry, and removes the staged directory. A successful file upload is independent of final-text settlement and does not establish background-result delivery.
 
-The selected main model is bound in turn-local `ACTIVE_MODEL` context and substituted by middleware rather than recompiling the graph. Summarization uses the selected main model's context budget; delegated subagents retain the startup model/summarizer. `context_doctor` is an optional read-only capability: `/context-doctor` reads the active checkpoint under a ten-second host bound and returns bounded token estimates without invoking a model or changing state.
+## Shutdown and focused tests
 
-## Focused change checks
+Runtime shutdown closes optional external sessions, cancels background workers, then clears the graph and closes the checkpointer. It waits up to ten seconds for workers. If one survives, `stop()` raises and deliberately leaves runtime resources open, avoiding writes by a live worker against closed resources; the host treats this as a component failure but continues shutdown.
 
-When changing this area, preserve candidate-before-replacement graph construction and capture graph, approval snapshot, selected model, request-local handlers, and host generation per turn. Do not transfer attended authority into cron, detached workers, or background delivery. Repair a cancelled thread before reuse, treat host-confirmed delivery as the semantic-history boundary, and requeue background results only when unintended loss prevented delivery.
+Focused regression coverage includes:
 
-Focused tests cover graph refresh isolation, shell hardening, approval and interruption recovery, model persistence/selection, host replacement and requeueing, scheduled history/delivery targeting and scheduler resilience. Messaging tests specifically verify narration ordering, no duplicate automatic narration for explicit `send_message`, request-local routing during concurrent invokes, generic failure responses, and expiration of a progress handler after the turn ends.
+- `libs/talon/tests/unit_tests/test_background.py`: capacity and owner isolation, worker state and cancellation, acknowledgement and requeue, safe failure text, shutdown, and the separate cron-inline path.
+- `libs/talon/tests/test_host.py`: dispatch eligibility, suppressed and discarded settlement, history delivery, and sending a staged agent file to its originating chat.
+- `libs/talon/tests/unit_tests/test_research_subagents.py`: fresh child context and capabilities, including the inability of background children to complete interactive approvals.
+
+When changing this area, test the three settlement milestones independently: worker completion, successful main-graph processing, and confirmed channel delivery.

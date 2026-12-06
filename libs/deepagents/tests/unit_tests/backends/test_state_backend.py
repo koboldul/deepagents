@@ -48,6 +48,30 @@ def test_upload_download_round_trip(monkeypatch: pytest.MonkeyPatch, initial: by
     assert response.content == uploaded
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("max_count", [None, 1])
+@pytest.mark.parametrize("glob", [None, "*.txt", "*.png"])
+async def test_state_backend_grep_skips_binary_uploads(
+    monkeypatch: pytest.MonkeyPatch, *, use_async: bool, max_count: int | None, glob: str | None
+) -> None:
+    """Binary payloads neither appear in grep results nor consume the match limit."""
+    backend = StateBackend()
+    files: dict[str, Any] = {}
+    monkeypatch.setattr(backend, "_read_files", lambda: files)
+    monkeypatch.setattr(backend, "_send_files_update", files.update)
+    responses = backend.upload_files([("/image.png", b"\xff\xff\xff"), ("/client.txt", b"GET /api")])
+    assert all(response.error is None for response in responses)
+
+    if use_async:
+        result = await backend.agrep("/", path="/", glob=glob, max_count=max_count)
+    else:
+        result = backend.grep("/", path="/", glob=glob, max_count=max_count)
+
+    assert result.error is None
+    assert result.matches == ([] if glob == "*.png" else [{"path": "/client.txt", "line": 1, "text": "GET /api"}])
+    assert result.truncated is False
+
+
 @pytest.mark.parametrize(("offset", "limit"), [(0, 0), (0, -3), (-1, 0)])
 def test_state_backend_read_non_positive_limit_returns_empty_read(monkeypatch: pytest.MonkeyPatch, offset: int, limit: int) -> None:
     """`StateBackend.read` inherits the shared clamp rather than raising."""
@@ -124,6 +148,26 @@ def test_state_backend_reports_utf8_byte_sizes(monkeypatch: pytest.MonkeyPatch) 
     matches = backend.glob("*.txt", path="/").matches
     assert matches is not None
     assert matches[0]["size"] == expected_size
+
+
+def test_state_backend_stores_lone_surrogates_as_replacement_characters(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Text with lone UTF-16 surrogates, as JavaScript strings can hold, stays listable and readable."""
+    backend = StateBackend()
+    files: dict[str, Any] = {}
+    monkeypatch.setattr(backend, "_read_files", lambda: files)
+    monkeypatch.setattr(backend, "_send_files_update", files.update)
+
+    backend.write("/dir/cut.txt", "\ude00 hi")
+    backend.write("/dir/pair.txt", "\ud83d\ude00")
+    assert backend.edit("/dir/pair.txt", "\U0001f600", "\U0001f600 \ud800").error is None
+
+    sizes = {"/dir/cut.txt": 6, "/dir/pair.txt": 8}
+    assert {entry["path"]: entry["size"] for entry in backend.ls("/dir").entries or []} == sizes
+    assert {entry["path"]: entry["size"] for entry in backend.glob("*.txt", path="/dir").matches or []} == sizes
+    assert backend.read("/dir/cut.txt").file_data["content"] == "\ufffd hi"
+    [cut, pair] = backend.download_files(["/dir/cut.txt", "/dir/pair.txt"])
+    assert cut.content == "\ufffd hi".encode()
+    assert pair.content == "\U0001f600 \ufffd".encode()
 
 
 def test_state_backend_reads_legacy_list_content_for_non_text_path(monkeypatch: pytest.MonkeyPatch) -> None:

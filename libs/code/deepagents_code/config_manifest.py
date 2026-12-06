@@ -44,17 +44,19 @@ from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
     Any,
+    Generic,
     Literal,
     NotRequired,
     TypedDict,
+    TypeIs,
+    TypeVar,
     Unpack,
     get_args,
     overload,
 )
 
-from typing_extensions import TypeIs
-
 from deepagents_code import _env_vars
+from deepagents_code.terminal_title import DEFAULT_TERMINAL_TAB_TITLE
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -110,6 +112,15 @@ MCP_TOOL_TIMEOUT_FLOOR = 1.0
 
 MCP_TOOL_TIMEOUT_CEILING = 900.0
 """Largest accepted MCP tool-call timeout."""
+
+MCP_STARTUP_TIMEOUT_SECONDS_DEFAULT = 30.0
+"""Default per-server deadline for connecting and listing tools."""
+
+MCP_STARTUP_TIMEOUT_FLOOR = 1.0
+"""Smallest accepted per-server MCP discovery deadline."""
+
+MCP_STARTUP_TIMEOUT_CEILING = 600.0
+"""Largest accepted per-server MCP discovery deadline."""
 
 RECURSION_LIMIT_FLOOR = 25
 """Smallest `recursion_limit` accepted from managed config, the env var, or TOML.
@@ -480,8 +491,11 @@ type _SynthesizedStrKind = Literal[
 ]
 
 
+T_co = TypeVar("T_co", covariant=True)
+
+
 @dataclass(frozen=True)
-class ConfigOption[T]:
+class ConfigOption(Generic[T_co]):  # noqa: UP046  # Explicit covariance avoids dataclass __replace__ inference.
     """One user-tunable configuration option and where it can be set.
 
     `T` is the type `ConfigResolver.get` yields for this option. It is not
@@ -507,7 +521,7 @@ class ConfigOption[T]:
     kind: OptionKind
     """How env/TOML values are coerced to a typed value."""
 
-    default: T | None = None
+    default: T_co | None = None
     """Typed default value, or `None` when there is no static default.
 
     Declaring one is what removes `None` from `T`: `_resolve` falls back to
@@ -870,7 +884,7 @@ def load_config_toml() -> dict[str, Any]:
             return tomllib.load(f)
     except FileNotFoundError:
         return {}
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+    except OSError, tomllib.TOMLDecodeError, UnicodeDecodeError:
         # `UnicodeDecodeError` is neither of the other two (it subclasses
         # `ValueError`), but a file saved as UTF-16 or holding a stray byte is
         # unreadable TOML in exactly the same way -- without it, a config that
@@ -1170,7 +1184,7 @@ def _notify_cli_warning(message: str) -> bool:
         from textual._context import active_app  # noqa: PLC2701
 
         app = active_app.get()
-    except (ImportError, LookupError):
+    except ImportError, LookupError:
         return False
     if not app.is_running:
         return False
@@ -1395,6 +1409,7 @@ def load_bool_display_preference(
     key: str,
     *,
     fallback: bool,
+    default: bool | None = None,
     on_rejected: Callable[[str], None] | None = None,
 ) -> bool:
     """Resolve a boolean `Display` option through the config manifest.
@@ -1418,6 +1433,9 @@ def load_bool_display_preference(
             not a `BOOL` option — both mean a caller and the manifest disagree.
             Pinned against each option's declared default by
             `test_bool_display_preference_fallbacks_match_the_manifest`.
+        default: Value to use instead of the declared default when no tier
+            sets the option. For a mode whose default differs from the
+            manifest's, such as headless reasoning output.
         on_rejected: Called once per rejection reason when a tier at or above
             the winning tier supplied a value that failed to parse — a
             rejection a weaker tier could not have influenced, and one at a
@@ -1433,6 +1451,7 @@ def load_bool_display_preference(
     Returns:
         The resolved value.
     """
+    from deepagents_code.configuration.resolver import DEFAULT_RANK
     from deepagents_code.configuration.types import Invalid
 
     option = get_option(key)
@@ -1456,6 +1475,8 @@ def load_bool_display_preference(
     ranked = _resolve_option(option)
     _emit_ranked_diagnostics(option, ranked)
     resolved = bool(ranked.value)
+    if default is not None and ranked.ranks == (DEFAULT_RANK,):
+        resolved = default
     # Keep the source: a display option turned off by managed policy is
     # otherwise indistinguishable from one the user turned off themselves.
     # Visible under `DEEPAGENTS_CODE_DEBUG`; `dcode config get` is the answer
@@ -1713,6 +1734,57 @@ def resolve_mcp_tool_timeout(
         managed_toml_data=managed_toml_data,
     )
     return value
+
+
+def _is_valid_mcp_startup_timeout(value: object) -> TypeIs[float]:
+    """Return whether `value` is an accepted MCP discovery deadline."""
+    return (
+        isinstance(value, float)
+        and math.isfinite(value)
+        and MCP_STARTUP_TIMEOUT_FLOOR <= value <= MCP_STARTUP_TIMEOUT_CEILING
+    )
+
+
+def resolve_mcp_startup_timeout_with_source(
+    *,
+    toml_data: dict[str, Any] | None = None,
+    managed_toml_data: dict[str, Any] | None = None,
+) -> tuple[float, str]:
+    """Resolve the default per-server deadline for MCP discovery.
+
+    Out-of-range overrides fall through to the next configuration source.
+
+    Args:
+        toml_data: Parsed user TOML. Omit both tables to use the shared resolver.
+        managed_toml_data: Parsed managed TOML for an explicit generation.
+
+    Returns:
+        `(timeout_seconds, source)` with the timeout within the accepted bounds.
+    """
+    option = get_option("mcp.startup_timeout")
+    if option is None:
+        return MCP_STARTUP_TIMEOUT_SECONDS_DEFAULT, "default"
+    resolver = _resolver_for_option_sources(
+        toml_data=toml_data, managed_toml_data=managed_toml_data
+    )
+    excluded: set[int] = set()
+    while True:
+        resolved = resolver.get_without_ranks(option, excluded)
+        _emit_ranked_diagnostics(option, resolved)
+        value, source = resolved.value, _ranked_source(resolved)
+        if _is_valid_mcp_startup_timeout(value):
+            return value, source
+        if source == "default" or not resolved.ranks:
+            return MCP_STARTUP_TIMEOUT_SECONDS_DEFAULT, "default"
+        logger.warning(
+            "Ignoring %s mcp.startup_timeout %r (expected seconds in [%g, %g]); "
+            "falling through to the next config source",
+            source,
+            value,
+            MCP_STARTUP_TIMEOUT_FLOOR,
+            MCP_STARTUP_TIMEOUT_CEILING,
+        )
+        excluded.update(resolved.ranks)
 
 
 def blank_auto_classifier_env_name() -> str | None:
@@ -2134,7 +2206,7 @@ def is_provider_package_installed(provider: str) -> bool:
         return True
     try:
         return importlib.util.find_spec(dependency[0]) is not None
-    except (ImportError, ValueError):
+    except ImportError, ValueError:
         # `find_spec` re-raises errors from a broken parent package and raises
         # `ValueError` for a malformed spec. Treat "can't tell" as "missing"
         # so the model selector routes to the install prompt rather than
@@ -2261,6 +2333,30 @@ _STATIC_OPTIONS: tuple[ConfigOption[object], ...] = (
         empty_env_is_false=True,
     ),
     ConfigOption(
+        key="display.terminal_status",
+        group="Display",
+        summary=(
+            "Report agent status (working, waiting on you, done, failed) to terminals "
+            "that support OSC 7501."
+        ),
+        kind=OptionKind.BOOL,
+        default=True,
+        env_var=_env_vars.TERMINAL_STATUS,
+        toml_keys=("ui", "terminal_status"),
+        empty_env_is_false=True,
+    ),
+    ConfigOption(
+        key="terminal.tab_title",
+        group="Display",
+        summary=(
+            "Terminal tab title template using {app_name}, {thread_name}, {cwd}, "
+            "and {branch}."
+        ),
+        kind=OptionKind.STR,
+        default=DEFAULT_TERMINAL_TAB_TITLE,
+        toml_keys=("terminal", "tab_title"),
+    ),
+    ConfigOption(
         key="display.show_message_timestamps",
         group="Display",
         summary="Show the timestamp footer under each chat message.",
@@ -2339,9 +2435,12 @@ _STATIC_OPTIONS: tuple[ConfigOption[object], ...] = (
     ConfigOption(
         key="display.show_reasoning",
         group="Display",
-        summary="Show provider-visible reasoning in local output (off by default).",
+        summary=(
+            "Show provider-visible reasoning in local output "
+            "(on in the TUI, off in headless mode)."
+        ),
         kind=OptionKind.BOOL,
-        default=False,
+        default=True,
         env_var=_env_vars.SHOW_REASONING,
         toml_keys=("ui", "show_reasoning"),
         cli_flag="--show-reasoning",
@@ -2364,6 +2463,15 @@ _STATIC_OPTIONS: tuple[ConfigOption[object], ...] = (
         default=False,
         env_var=_env_vars.DEBUG_CONSOLE_CLICK_TO_COPY,
         toml_keys=("ui", "debug_console_click_to_copy"),
+    ),
+    ConfigOption(
+        key="display.ask_about_selection",
+        group="Display",
+        summary='Show "Ask about this" for selected conversation text (on by default).',
+        kind=OptionKind.BOOL,
+        default=True,
+        env_var=_env_vars.ASK_ABOUT_SELECTION,
+        toml_keys=("ui", "ask_about_selection"),
     ),
     ConfigOption(
         key="display.collapse_pastes",
@@ -2464,7 +2572,7 @@ _STATIC_OPTIONS: tuple[ConfigOption[object], ...] = (
         summary="Default model spec ('provider:model') used at launch.",
         kind=OptionKind.STR,
         toml_keys=("models", "default"),
-        cli_flag="--set-default-model",
+        cli_flag="--default-model",
     ),
     ConfigOption(
         key="models.recent",
@@ -2614,6 +2722,19 @@ _STATIC_OPTIONS: tuple[ConfigOption[object], ...] = (
         toml_keys=("tracing", "langsmith_redact"),
     ),
     ConfigOption(
+        key="tracing.git_attribution",
+        group="Tracing",
+        summary=(
+            "Run read-only git checks around checkout-changing tools to label "
+            "traces with the repository and branch worked on."
+        ),
+        kind=OptionKind.BOOL,
+        default=True,
+        env_var=_env_vars.GIT_ATTRIBUTION,
+        empty_env_is_false=True,
+        toml_keys=("tracing", "git_attribution"),
+    ),
+    ConfigOption(
         key="tracing.user_id",
         group="Tracing",
         summary="User identifier attached to LangSmith trace metadata.",
@@ -2665,12 +2786,25 @@ _STATIC_OPTIONS: tuple[ConfigOption[object], ...] = (
         env_var=_env_vars.OLLAMA_DISCOVERY,
     ),
     ConfigOption(
+        key="models.provider_tool_search",
+        group="Tools",
+        summary=(
+            "Use provider-native MCP tool discovery on supported OpenAI/Anthropic "
+            "models, directly or through LangSmith gateway; other routes stay eager."
+        ),
+        kind=OptionKind.BOOL,
+        default=True,
+        env_var=_env_vars.PROVIDER_TOOL_SEARCH,
+        empty_env_is_false=True,
+        toml_keys=("models", "provider_tool_search"),
+    ),
+    ConfigOption(
         key="models.openai_prompt_cache_key",
         group="Tools",
         summary=(
-            "Attach a per-thread prompt_cache_key to OpenAI-provider model calls "
-            "for reliable prompt-cache routing; disable for endpoints that reject "
-            "unknown request fields."
+            "Attach a per-install prompt_cache_key to OpenAI-provider model calls "
+            "so threads share prompt-cache routing; disable for endpoints that "
+            "reject unknown request fields."
         ),
         kind=OptionKind.BOOL,
         default=True,
@@ -2894,6 +3028,21 @@ _STATIC_OPTIONS: tuple[ConfigOption[object], ...] = (
         env_var=_env_vars.HISTORY_RETENTION_DAYS,
         toml_keys=("history", "retention_days"),
     ),
+    ConfigOption(
+        key="history.idle_compaction_tokens",
+        group="History",
+        summary=(
+            "Automatically offload idle context at this token count during the "
+            "final 20% of prompt-cache retention, capped at 120 seconds "
+            "(disabled by default; "
+            "0 disables). Uses the "
+            "offload model and may incur summarization costs."
+        ),
+        kind=OptionKind.NON_NEGATIVE_INT,
+        default=0,
+        env_var=_env_vars.IDLE_COMPACTION_TOKENS,
+        toml_keys=("history", "idle_compaction_tokens"),
+    ),
     # --- Warnings ------------------------------------------------------
     ConfigOption(
         key="warnings.cache_prompt",
@@ -2978,6 +3127,19 @@ _STATIC_OPTIONS: tuple[ConfigOption[object], ...] = (
         env_var=_env_vars.MCP_TOOL_TIMEOUT,
         toml_keys=("mcp", "tool_timeout"),
     ),
+    ConfigOption(
+        key="mcp.startup_timeout",
+        group="MCP",
+        summary=(
+            "Seconds one MCP server may take to connect and list its tools "
+            "(1-600); per-server startupTimeout overrides it. Headless launches "
+            "still wait at most 60s for the agent."
+        ),
+        kind=OptionKind.FLOAT,
+        default=MCP_STARTUP_TIMEOUT_SECONDS_DEFAULT,
+        env_var=_env_vars.MCP_STARTUP_TIMEOUT,
+        toml_keys=("mcp", "startup_timeout"),
+    ),
     # Project trust lists are parsed by `model_config.load_mcp_server_trust_lists`,
     # which reads them only from the user-level config.toml (never a project file),
     # so they are STRUCTURED-for-discovery here rather than env-backed scalars. The
@@ -3044,7 +3206,10 @@ _STATIC_OPTIONS: tuple[ConfigOption[object], ...] = (
     ConfigOption(
         key="plugins.auto_update",
         group="Plugins",
-        summary="Update opted-in plugins after the first prompt; disable globally.",
+        summary=(
+            "Check plugins for updates after the first prompt and install "
+            "opted-in ones; disable globally."
+        ),
         kind=OptionKind.BOOL,
         default=True,
         env_var=_env_vars.PLUGIN_AUTO_UPDATE,
@@ -3060,7 +3225,7 @@ _STATIC_OPTIONS: tuple[ConfigOption[object], ...] = (
         default=True,
         env_var=_env_vars.AUTO_UPDATE,
         toml_keys=("update", "auto_update"),
-        cli_flag="--set-auto-update",
+        cli_flag="--auto-update",
     ),
     ConfigOption(
         key="update.no_update_check",

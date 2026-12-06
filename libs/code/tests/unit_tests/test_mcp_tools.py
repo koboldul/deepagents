@@ -14,6 +14,7 @@ import textwrap
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -46,7 +47,6 @@ from deepagents_code.mcp_tools import (
     MCPToolInfo,
     _apply_tool_filter,
     _build_transport,
-    _check_remote_server,
     _check_stdio_server,
     _gather_bounded,
     _json_error_snippet,
@@ -54,14 +54,17 @@ from deepagents_code.mcp_tools import (
     _mcp_tool_name,
     _same_config_location,
     _server_stderr_log,
+    _validate_server_config,
     _warm_mcp_adapter_imports,
     discover_mcp_config_sources,
     extract_project_server_summaries,
     get_mcp_tools,
+    is_user_mcp_config_path,
     load_mcp_config,
     load_mcp_config_lenient,
     load_merged_mcp_configs_lenient,
     resolve_and_load_mcp_tools,
+    resolve_mcp_server_sources,
 )
 from deepagents_code.project_utils import ProjectContext
 
@@ -79,6 +82,12 @@ def _set_profile_root(
     snapshot = _capture_paths(str(root), launch_home=launch_home)
     monkeypatch.setattr("deepagents_code._paths.PATHS", snapshot)
     monkeypatch.setattr("deepagents_code.mcp_tools.PATHS", snapshot)
+
+
+@pytest.mark.parametrize("value", ["true", 1, None, []])
+def test_skill_only_requires_boolean(value: object) -> None:
+    with pytest.raises(TypeError, match="'skillOnly' must be a boolean"):
+        _validate_server_config("records", {"command": "node", "skillOnly": value})
 
 
 def _raise_oserror() -> Path:
@@ -575,10 +584,9 @@ async def test_remote_transport_loading(
     )
     assert config == original
     mcp_servers.register("api", "search")
-    with patch("deepagents_code.mcp_tools._check_remote_server"):
-        tools, manager, _ = await get_mcp_tools(
-            write_config({"mcpServers": {"api": config}})
-        )
+    tools, manager, _ = await get_mcp_tools(
+        write_config({"mcpServers": {"api": config}})
+    )
     assert manager is not None
     try:
         assert [tool.name for tool in tools] == ["api_search"]
@@ -864,6 +872,40 @@ class TestDiscoverMcpConfigs:
     """Tests for file-system discovery of MCP config files."""
 
 
+class TestTrustPromptProvenance:
+    """Tests for the display-only provenance helpers the trust prompt uses."""
+
+    def test_sources_follow_precedence_and_skip_unreadable(
+        self, tmp_path: Path
+    ) -> None:
+        """The later file wins a shared name; a broken file contributes nothing."""
+        low = tmp_path / "low.json"
+        high = tmp_path / "high.json"
+        broken = tmp_path / "broken.json"
+        low.write_text(
+            json.dumps({"mcpServers": {"a": {"command": "x"}, "b": {"command": "x"}}})
+        )
+        high.write_text(json.dumps({"mcpServers": {"b": {"command": "y"}}}))
+        broken.write_text("{not json")
+
+        sources = resolve_mcp_server_sources([low, high, broken, tmp_path / "gone"])
+
+        assert sources == {"a": low, "b": high}
+
+    def test_user_config_path_detection(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Only the profile's own `.mcp.json` counts as the user config."""
+        home = tmp_path / "home"
+        profile = home / ".deepagents"
+        profile.mkdir(parents=True)
+        (profile / ".mcp.json").write_text("{}")
+        _set_profile_root(monkeypatch, profile, launch_home=home)
+
+        assert is_user_mcp_config_path(profile / ".mcp.json")
+        assert not is_user_mcp_config_path(home / ".mcp.json")
+
+
 class TestLoadMcpConfigLenient:
     """Tests for `load_mcp_config_lenient` / `load_mcp_config_with_error`."""
 
@@ -959,13 +1001,7 @@ class TestGetMCPTools:
     @pytest.fixture(autouse=True)
     def _bypass_health_checks(self) -> Generator[None]:
         """Bypass pre-flight health checks for tests in this class."""
-        with (
-            patch("deepagents_code.mcp_tools._check_stdio_server"),
-            patch(
-                "deepagents_code.mcp_tools._check_remote_server",
-                new_callable=AsyncMock,
-            ),
-        ):
+        with patch("deepagents_code.mcp_tools._check_stdio_server"):
             yield
 
     async def test_get_mcp_tools_success(
@@ -1041,6 +1077,35 @@ class TestGetMCPTools:
         }
         assert original_name in str(result)
         await manager.cleanup()  # ty: ignore
+
+    @pytest.mark.parametrize("skill_only", [False, True])
+    async def test_skill_only_tools_keep_mcp_identity(
+        self,
+        mcp_servers: MCPServerRegistry,
+        skill_only: bool,
+    ) -> None:
+        """Skill-only loading preserves filtering and MCP dispatch metadata."""
+        mcp_servers.register("records", "read", "write")
+        tools, manager, infos = await _load_tools_from_config(
+            {
+                "mcpServers": {
+                    "records": {
+                        "command": "node",
+                        "skillOnly": skill_only,
+                        "allowedTools": ["read"],
+                    }
+                }
+            },
+            stateless=True,
+        )
+        assert manager is None
+        assert len(tools) == 1
+        metadata = tools[0].metadata or {}
+        assert bool(metadata.get("_deepagents_code_skill_only")) is skill_only
+        assert metadata["_deepagents_code_mcp"] is True
+        assert metadata["_deepagents_code_mcp_server"] == "records"
+        assert infos[0].tools[0].name == tools[0].name
+        assert "read" in str(await tools[0].ainvoke({}))
 
     async def test_long_tool_name_keeps_the_original_in_metadata(
         self,
@@ -1558,15 +1623,6 @@ def _failing_backend(error: BaseException) -> Any:  # noqa: ANN401
 class TestLoadToolsFromConfigOAuth:
     """OAuth-specific MCP loading behavior."""
 
-    @pytest.fixture(autouse=True)
-    def _bypass_health_checks(self) -> Generator[None]:
-        """Bypass remote health checks for tests in this class."""
-        with patch(
-            "deepagents_code.mcp_tools._check_remote_server",
-            new_callable=AsyncMock,
-        ):
-            yield
-
     async def test_missing_tokens_skip_server_with_login_hint(
         self,
     ) -> None:
@@ -2016,16 +2072,117 @@ class TestResolveAndLoadMcpTools:
         )
         caplog.set_level(logging.WARNING, logger="deepagents_code.mcp_tools")
 
-        tools, _manager, _infos = await resolve_and_load_mcp_tools(
+        tools, _manager, infos = await resolve_and_load_mcp_tools(
             trust_project_mcp=False,
         )
 
         assert tools == []
         assert mock_load.call_count == 0
+        # `False` is a "deny for this session" answer: settled, so the servers
+        # are logged but not re-surfaced as awaiting approval.
+        assert infos == []
         assert "Skipped untrusted project MCP servers:\n" in caplog.text
         assert "- evil [http]: http://169.254.169.254" in caplog.text
         assert "- docs-langchain [http]: https://docs.langchain.com/mcp" in caplog.text
         assert "; docs-langchain" not in caplog.text
+
+    @patch("deepagents_code.mcp_tools._load_tools_from_config")
+    @patch("deepagents_code.mcp_tools.discover_mcp_config_sources")
+    async def test_rejected_project_server_not_reported_as_untrusted(
+        self,
+        mock_discover: MagicMock,
+        mock_load: AsyncMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An explicitly rejected name is a settled choice, not pending approval."""
+        project_cfg = tmp_path / ".mcp.json"
+        project_cfg.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "rejected": {"transport": "http", "url": "https://a.test"},
+                        "pending": {"transport": "http", "url": "https://b.test"},
+                    }
+                }
+            )
+        )
+        mock_discover.return_value = [
+            DiscoveredMCPConfig(project_cfg, MCPConfigScope.PROJECT, tmp_path)
+        ]
+        mock_load.return_value = ([], None, [])
+        monkeypatch.setattr(
+            "deepagents_code.model_config.DEFAULT_CONFIG_PATH",
+            tmp_path / "config.toml",
+        )
+        monkeypatch.delenv(
+            model_config._env_vars.DANGEROUSLY_ENABLE_PROJECT_MCP_SERVERS,
+            raising=False,
+        )
+        monkeypatch.setenv("DEEPAGENTS_CODE_DISABLED_PROJECT_MCP_SERVERS", "rejected")
+
+        _tools, _manager, infos = await resolve_and_load_mcp_tools(
+            trust_project_mcp=None,
+        )
+
+        assert [(i.name, i.status) for i in infos] == [("pending", "untrusted")]
+
+        # A session-wide deny settles every dropped server, not just saved ones.
+        _tools, _manager, infos = await resolve_and_load_mcp_tools(
+            trust_project_mcp=False,
+        )
+
+        assert infos == []
+
+    @patch("deepagents_code.mcp_tools._load_tools_from_config")
+    @patch("deepagents_code.mcp_tools.discover_mcp_config_sources")
+    async def test_f2_disabled_unapproved_server_reported_as_disabled(
+        self,
+        mock_discover: MagicMock,
+        mock_load: AsyncMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Switching a server off with F2 wins over its pending approval."""
+        project_cfg = tmp_path / ".mcp.json"
+        project_cfg.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "off": {"transport": "http", "url": "https://a.test"},
+                        "pending": {"transport": "http", "url": "https://b.test"},
+                    }
+                }
+            )
+        )
+        mock_discover.return_value = [
+            DiscoveredMCPConfig(project_cfg, MCPConfigScope.PROJECT, tmp_path)
+        ]
+        monkeypatch.setattr(
+            "deepagents_code.model_config.DEFAULT_CONFIG_PATH",
+            tmp_path / "config.toml",
+        )
+        monkeypatch.delenv(
+            model_config._env_vars.DANGEROUSLY_ENABLE_PROJECT_MCP_SERVERS,
+            raising=False,
+        )
+        monkeypatch.delenv(
+            "DEEPAGENTS_CODE_DISABLED_PROJECT_MCP_SERVERS", raising=False
+        )
+
+        with patch(
+            "deepagents_code.mcp_disabled.get_disabled_servers",
+            return_value={"off"},
+        ):
+            _tools, _manager, infos = await resolve_and_load_mcp_tools(
+                trust_project_mcp=None,
+            )
+
+        assert mock_load.call_count == 0
+        assert [(i.name, i.status) for i in infos] == [
+            ("off", "disabled"),
+            ("pending", "untrusted"),
+        ]
 
     @patch("deepagents_code.mcp_tools._load_tools_from_config")
     @patch("deepagents_code.mcp_tools.discover_mcp_config_sources")
@@ -2311,43 +2468,6 @@ class TestHealthChecks:
             if manager is not None:
                 await manager.cleanup()
 
-    async def test_expanded_url_is_redacted_from_preflight_error(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Expanded URL credentials never reach status or warning text."""
-        secret = "url-token-must-not-leak"
-        monkeypatch.setenv("MCP_TOKEN", secret)
-        client = AsyncMock()
-        client.head.side_effect = httpx.InvalidURL(f"invalid URL containing {secret}")
-        client.__aenter__ = AsyncMock(return_value=client)
-        client.__aexit__ = AsyncMock(return_value=False)
-        caplog.set_level(logging.WARNING, logger="deepagents_code.mcp_tools")
-
-        with patch("httpx.AsyncClient", return_value=client):
-            tools, manager, infos = await _load_tools_from_config(
-                {
-                    "mcpServers": {
-                        "remote": {
-                            "transport": "http",
-                            "url": "not a url?token=${MCP_TOKEN}",
-                        }
-                    }
-                }
-            )
-
-        assert tools == []
-        assert infos[0].status == "error"
-        assert "configured URL is unreachable" in (infos[0].error or "")
-        # The failure *class* is surfaced for diagnosability; it never
-        # embeds the URL, so it is safe to include even when redacting.
-        assert "InvalidURL" in (infos[0].error or "")
-        assert secret not in (infos[0].error or "")
-        assert secret not in caplog.text
-        assert manager is not None
-        await manager.cleanup()
-
     async def test_expanded_url_is_redacted_from_discovery_error(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -2377,10 +2497,6 @@ class TestHealthChecks:
 
         caplog.set_level(logging.DEBUG, logger="deepagents_code.mcp_tools")
         with (
-            patch(
-                "deepagents_code.mcp_tools._check_remote_server",
-                new_callable=AsyncMock,
-            ),
             patch(
                 "fastmcp.server.providers.proxy.StatefulProxyClient",
                 _fail_connect,
@@ -2416,9 +2532,7 @@ class TestHealthChecks:
     ) -> None:
         """Resolved values never reach the connection-build error path either.
 
-        Covers the `_preflight_and_connect` setup catch (token-store / provider
-        construction), which runs after preflight succeeds and after `${...}`
-        refs are expanded.
+        Covers the `_prepare_transport` setup catch after `${...}` refs expand.
         """
         secret = "build-token-must-not-leak"
         monkeypatch.setenv("MCP_TOKEN", secret)
@@ -2428,13 +2542,7 @@ class TestHealthChecks:
         )
         caplog.set_level(logging.DEBUG, logger="deepagents_code.mcp_tools")
 
-        with (
-            patch(
-                "deepagents_code.mcp_tools._check_remote_server",
-                new_callable=AsyncMock,
-            ),
-            patch("deepagents_code.mcp_auth.FileTokenStorage", return_value=storage),
-        ):
+        with patch("deepagents_code.mcp_auth.FileTokenStorage", return_value=storage):
             tools, manager, infos = await _load_tools_from_config(
                 {
                     "mcpServers": {
@@ -2486,13 +2594,7 @@ class TestToolOrdering:
     @pytest.fixture(autouse=True)
     def _bypass_health_checks(self) -> Generator[None]:
         """Bypass health checks for ordering tests."""
-        with (
-            patch("deepagents_code.mcp_tools._check_stdio_server"),
-            patch(
-                "deepagents_code.mcp_tools._check_remote_server",
-                new_callable=AsyncMock,
-            ),
-        ):
+        with patch("deepagents_code.mcp_tools._check_stdio_server"):
             yield
 
     async def test_tools_sorted_alphabetically(
@@ -2532,6 +2634,70 @@ class TestLoadToolsConcurrency:
             }
         }
 
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_ready_server_discovers_while_sibling_setup_waits(
+        self,
+        mcp_servers: MCPServerRegistry,
+        cancel: bool,
+    ) -> None:
+        """A slow token read cannot hold up ready discovery or leak its session."""
+        from fastmcp.server.providers.proxy import StatefulProxyClient
+
+        for name in ("slow", "ready"):
+            mcp_servers.register(name, "tool")
+        release = asyncio.Event()
+        ready = asyncio.Event()
+        clients: list[StatefulProxyClient] = []
+        list_tools = StatefulProxyClient.list_tools
+
+        async def get_tokens(storage: FileTokenStorage) -> None:
+            if storage._server_name == "slow":
+                await release.wait()
+
+        async def discover(client: StatefulProxyClient) -> list[Tool]:
+            clients.append(client)
+            tools = await list_tools(client)
+            ready.set()
+            return tools
+
+        config = {
+            "mcpServers": {
+                name: {"url": f"https://example.invalid/{name}"}
+                for name in ("slow", "ready")
+            }
+        }
+        with (
+            patch.object(FileTokenStorage, "get_tokens", get_tokens),
+            patch.object(StatefulProxyClient, "list_tools", discover),
+            patch(
+                "httpx.AsyncClient.head", side_effect=AssertionError("unexpected HEAD")
+            ),
+        ):
+            task = asyncio.create_task(_load_tools_from_config(config))
+            manager = None
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=5)
+                assert not task.done()
+                assert len(clients) == 1
+                assert clients[0].is_connected()
+                if cancel:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, timeout=5)
+                else:
+                    release.set()
+                    tools, manager, infos = await asyncio.wait_for(task, timeout=5)
+                    assert [info.name for info in infos] == ["slow", "ready"]
+                    assert all(info.status == "ok" for info in infos)
+                    assert [tool.name for tool in tools] == ["ready_tool", "slow_tool"]
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if manager is not None:
+                    await manager.cleanup()
+            assert not any(client.is_connected() for client in clients)
+
     async def test_discovery_keeps_every_server_separate(
         self,
         mcp_servers: MCPServerRegistry,
@@ -2550,44 +2716,60 @@ class TestLoadToolsConcurrency:
         assert manager is not None
         await manager.cleanup()
 
-    async def test_preflight_concurrency_is_bounded(
+    async def test_setup_and_discovery_share_concurrency_bound(
         self,
         monkeypatch: pytest.MonkeyPatch,
         mcp_servers: MCPServerRegistry,
     ) -> None:
-        """No more than `_MCP_LOAD_CONCURRENCY` servers are probed at once.
+        """A slot stays occupied from token lookup through tool discovery."""
+        from fastmcp.server.providers.proxy import StatefulProxyClient
 
-        The bound now governs pre-flight: discovery is one batched call, so
-        there is no per-server discovery fan-out left to bound.
-        """
-        monkeypatch.setattr(
-            "deepagents_code.mcp_tools._MCP_LOAD_CONCURRENCY", 2, raising=True
-        )
+        monkeypatch.setattr("deepagents_code.mcp_tools._MCP_LOAD_CONCURRENCY", 2)
         names = ["s1", "s2", "s3", "s4", "s5"]
         for name in names:
-            mcp_servers.register(name, f"t_{name}")
-        # `_check_stdio_server` is sync and invoked via `asyncio.to_thread`, so
-        # the shared counters need a real lock (`+=` is not atomic across
-        # threads).
-        stats = {"inflight": 0, "max_inflight": 0}
-        stats_lock = threading.Lock()
+            mcp_servers.register(name, "tool")
+        started = asyncio.Event()
+        inflight = peak = 0
+        list_tools = StatefulProxyClient.list_tools
 
-        def _slow_check(_name: str, _cfg: dict[str, Any]) -> None:
-            with stats_lock:
-                stats["inflight"] += 1
-                stats["max_inflight"] = max(stats["max_inflight"], stats["inflight"])
-            time.sleep(0.03)
-            with stats_lock:
-                stats["inflight"] -= 1
+        async def get_tokens(_storage: FileTokenStorage) -> None:
+            nonlocal inflight, peak
+            inflight += 1
+            peak = max(peak, inflight)
+            if inflight == 2:
+                started.set()
+            await started.wait()
 
-        with patch("deepagents_code.mcp_tools._check_stdio_server", _slow_check):
-            tools, manager, infos = await _load_tools_from_config(self._config(*names))
+        async def discover(client: StatefulProxyClient) -> list[Tool]:
+            nonlocal inflight
+            try:
+                return await list_tools(client)
+            finally:
+                inflight -= 1
 
-        assert stats["max_inflight"] == 2
-        assert [i.name for i in infos] == names
-        assert len(tools) == len(names)
+        with (
+            patch.object(FileTokenStorage, "get_tokens", get_tokens),
+            patch.object(StatefulProxyClient, "list_tools", discover),
+        ):
+            tools, manager, infos = await asyncio.wait_for(
+                _load_tools_from_config(
+                    {
+                        "mcpServers": {
+                            name: {"url": "https://example.invalid/mcp"}
+                            for name in names
+                        }
+                    }
+                ),
+                timeout=5,
+            )
         assert manager is not None
-        await manager.cleanup()
+        try:
+            assert peak == 2
+            assert inflight == 0
+            assert [info.name for info in infos] == names
+            assert len(tools) == len(names)
+        finally:
+            await manager.cleanup()
 
     async def test_order_preserved_when_later_servers_finish_first(
         self,
@@ -2788,6 +2970,120 @@ class TestLoadToolsConcurrency:
                 for client in clients:
                     await client._disconnect(force=True)
 
+    @pytest.mark.parametrize("protocol", ["http", "sse"])
+    @pytest.mark.parametrize("read_timeout", [None, 47.0])
+    async def test_remote_connect_timeout_preserves_read_and_auth(
+        self, protocol: str, read_timeout: float | None
+    ) -> None:
+        import httpx2
+
+        transport = _build_transport(
+            "remote",
+            protocol,
+            {"type": protocol, "url": "https://example.invalid/mcp"},
+            auth=None,
+            keep_alive=False,
+        )
+        from fastmcp.client.transports import SSETransport, StreamableHttpTransport
+
+        assert isinstance(transport, (SSETransport, StreamableHttpTransport))
+        factory = transport.httpx_client_factory
+        assert factory is not None
+        auth = httpx2.BasicAuth("user", "password")
+        timeout = httpx2.Timeout(30, read=read_timeout) if read_timeout else None
+        async with factory(
+            headers={"X-Test": "value"}, timeout=timeout, auth=auth
+        ) as client:
+            assert client.timeout.connect == pytest.approx(2.0)
+            assert client.timeout.read == (read_timeout or 300.0)
+            assert client.timeout.write == pytest.approx(30.0)
+            assert client.timeout.pool == pytest.approx(30.0)
+            assert client.auth is auth
+            assert client.headers["X-Test"] == "value"
+        if timeout is not None:
+            assert timeout.connect == pytest.approx(30.0)
+
+    @pytest.mark.parametrize("phase", ["connect", "discovery"])
+    async def test_slow_healthy_server_keeps_tools(self, phase: str) -> None:
+        """Healthy initialization and discovery may exceed the connect timeout."""
+        from fastmcp.client.transports import FastMCPTransport, StreamableHttpTransport
+        from fastmcp.server.providers.proxy import StatefulProxyClient
+
+        server = FakeMCPServer("remote", [("tool", "tool")])
+        remote = StreamableHttpTransport("https://example.invalid/mcp")
+        enter = StatefulProxyClient.__aenter__
+        list_tools = StatefulProxyClient.list_tools
+
+        async def connect(client: StatefulProxyClient) -> StatefulProxyClient:
+            if phase == "connect":
+                await asyncio.sleep(2.01)
+            client.transport = FastMCPTransport(server.server)
+            return await enter(client)
+
+        async def discover(client: StatefulProxyClient) -> list[Tool]:
+            if phase == "discovery":
+                await asyncio.sleep(2.01)
+            return await list_tools(client)
+
+        with (
+            patch("deepagents_code.mcp_tools._build_transport", return_value=remote),
+            patch.object(StatefulProxyClient, "__aenter__", connect),
+            patch.object(StatefulProxyClient, "list_tools", discover),
+        ):
+            tools, manager, infos = await _load_tools_from_config(
+                {"mcpServers": {"remote": {"url": "https://example.invalid/mcp"}}}
+            )
+        assert manager is not None
+        try:
+            assert infos[0].status == "ok"
+            assert [tool.name for tool in tools] == ["remote_tool"]
+        finally:
+            await manager.cleanup()
+
+    @pytest.mark.parametrize("status", ["unauthenticated", "error"])
+    async def test_discovery_failure_classifies_and_closes_backend(
+        self,
+        mcp_servers: MCPServerRegistry,
+        status: str,
+    ) -> None:
+        """A failed discovery disconnects its backend without losing its sibling."""
+        from fastmcp.server.providers.proxy import StatefulProxyClient
+
+        mcp_servers.register("failed", "fail")
+        mcp_servers.register("healthy", "tool")
+        clients: dict[str, StatefulProxyClient] = {}
+        list_tools = StatefulProxyClient.list_tools
+        request = httpx.Request("POST", "https://example.invalid/mcp")
+        response = httpx.Response(
+            401 if status == "unauthenticated" else 503,
+            request=request,
+            headers={
+                "WWW-Authenticate": 'Bearer resource_metadata="https://example.invalid/oauth"'
+            },
+        )
+
+        async def discover(client: StatefulProxyClient) -> list[Tool]:
+            tools = await list_tools(client)
+            clients[tools[0].name] = client
+            if tools[0].name == "fail":
+                msg = "discovery failed"
+                raise httpx.HTTPStatusError(msg, request=request, response=response)
+            return tools
+
+        with patch.object(StatefulProxyClient, "list_tools", discover):
+            tools, manager, infos = await _load_tools_from_config(
+                self._config("failed", "healthy")
+            )
+        assert manager is not None
+        try:
+            assert [info.status for info in infos] == [status, "ok"]
+            assert [tool.name for tool in tools] == ["healthy_tool"]
+            assert not clients["fail"].is_connected()
+            assert clients["tool"].is_connected()
+        finally:
+            await manager.cleanup()
+        assert not any(client.is_connected() for client in clients.values())
+
     async def test_tool_build_cancellation_closes_adopted_resources(
         self,
         mcp_servers: MCPServerRegistry,
@@ -2808,23 +3104,18 @@ class TestLoadToolsConcurrency:
         assert manager.client is None
 
     async def test_cancellation_propagates_and_cancels_siblings(self) -> None:
-        """A cancelled worker propagates and tears down its siblings.
-
-        Driven through remote pre-flight because that is the per-server step
-        that still awaits on the event loop: stdio pre-flight is dispatched to
-        a worker thread, which cancellation cannot interrupt.
-        """
+        sibling_started = asyncio.Event()
         sibling_cancelled = asyncio.Event()
 
-        async def _check(server_name: str, _cfg: dict[str, Any]) -> None:
-            if server_name == "cancel":
-                await asyncio.sleep(0.01)
+        async def get_tokens(storage: FileTokenStorage) -> None:
+            if storage._server_name == "cancel":
+                await sibling_started.wait()
                 raise asyncio.CancelledError
+            sibling_started.set()
             try:
-                await asyncio.sleep(10)
-            except asyncio.CancelledError:
+                await asyncio.Event().wait()
+            finally:
                 sibling_cancelled.set()
-                raise
 
         config = {
             "mcpServers": {
@@ -2833,7 +3124,7 @@ class TestLoadToolsConcurrency:
             }
         }
         with (
-            patch("deepagents_code.mcp_tools._check_remote_server", _check),
+            patch.object(FileTokenStorage, "get_tokens", get_tokens),
             pytest.raises(asyncio.CancelledError),
         ):
             await _load_tools_from_config(config)
@@ -2967,6 +3258,7 @@ class TestLoadToolsConcurrency:
 
         def _warm() -> None:
             events.append(("warm", threading.get_ident()))
+            _warm_mcp_adapter_imports()
 
         with patch("deepagents_code.mcp_tools._warm_mcp_adapter_imports", _warm):
             tools, manager, _infos = await _load_tools_from_config(self._config("only"))
@@ -3079,10 +3371,7 @@ class TestToolFilterEndToEnd:
 
     @pytest.fixture(autouse=True)
     def _bypass_health_checks(self) -> Generator[None]:
-        with (
-            patch("deepagents_code.mcp_tools._check_stdio_server"),
-            patch("deepagents_code.mcp_tools._check_remote_server"),
-        ):
+        with patch("deepagents_code.mcp_tools._check_stdio_server"):
             yield
 
     async def test_allowed_tools_filters_loaded_tools(
@@ -3452,6 +3741,39 @@ class TestSelectiveProjectMcpTrust:
         merged = await self._resolve_merged(
             project, monkeypatch, user_config=user_config, trust_project_mcp=False
         )
+
+        assert merged is not None
+        assert set(merged["mcpServers"]) == {"docs"}
+
+    async def test_symlinked_approval_root_does_not_block_event_loop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An approval saved under a symlinked path must not block the loop.
+
+        Normalizing the saved root calls `Path.resolve()`, which calls
+        `os.readlink` for a symlinked component. `langgraph dev` runs
+        BlockBuster on the server loop, so a synchronous trust-list load
+        crashed server startup.
+        """
+        from blockbuster import BlockBuster
+
+        project = tmp_path / "project"
+        project.mkdir()
+        servers = {"docs": self._stdio()}
+        self._write_project_config(project, servers)
+        link = tmp_path / "link"
+        link.symlink_to(tmp_path)
+        user_config = tmp_path / "config.toml"
+        self._write_user_approvals(user_config, link / "project", servers, ["docs"])
+
+        guard = BlockBuster()
+        guard.functions["os.readlink"].activate()
+        try:
+            merged = await self._resolve_merged(
+                project, monkeypatch, user_config=user_config, trust_project_mcp=False
+            )
+        finally:
+            guard.deactivate()
 
         assert merged is not None
         assert set(merged["mcpServers"]) == {"docs"}
@@ -4589,3 +4911,310 @@ class TestStderrLogSink:
     def test_unsafe_server_name_cannot_choose_the_path(self) -> None:
         with pytest.raises(MCPConfigError, match="unsafe server name"):
             _server_stderr_log("../../etc/passwd")
+
+
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        (True, TypeError),
+        ("5", TypeError),
+        (0.5, ValueError),
+        (601, ValueError),
+        (float("nan"), ValueError),
+    ],
+)
+def test_startup_timeout_is_validated(value: object, error: type[Exception]) -> None:
+    with pytest.raises(error, match="'startupTimeout' must be"):
+        _validate_server_config("slow", {"command": "node", "startupTimeout": value})
+
+
+def test_startup_timeout_override_wins_over_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from deepagents_code import _env_vars
+    from deepagents_code.mcp_tools import _server_startup_timeouts
+
+    monkeypatch.setenv(_env_vars.MCP_STARTUP_TIMEOUT, "12")
+    timeouts = _server_startup_timeouts(
+        [("slow", {"command": "node", "startupTimeout": 90}), ("fast", {})]
+    )
+
+    assert timeouts == {"slow": 90.0, "fast": 12.0}
+
+
+class TestDiscoveryDeadline:
+    """A server that hangs during discovery is cut off without stalling others."""
+
+    @pytest.fixture(autouse=True)
+    def _bypass_stdio_health_check(self) -> Generator[None]:
+        with patch("deepagents_code.mcp_tools._check_stdio_server"):
+            yield
+
+    async def test_hung_server_times_out_and_siblings_load(
+        self, mcp_servers: MCPServerRegistry
+    ) -> None:
+        from fastmcp.server.providers.proxy import StatefulProxyClient
+
+        from deepagents_code import mcp_tools as module
+
+        for name in ("slow", "ready"):
+            mcp_servers.register(name, "tool")
+        from deepagents_code.launch_status import LaunchStatus
+
+        list_tools = StatefulProxyClient.list_tools
+        clients: list[StatefulProxyClient] = []
+        progress = LaunchStatus()
+
+        async def discover(client: StatefulProxyClient) -> list[Tool]:
+            clients.append(client)
+            if client.transport.server.name == "slow":
+                await asyncio.Event().wait()
+            return await list_tools(client)
+
+        config = {
+            "mcpServers": {name: {"command": "node"} for name in ("slow", "ready")}
+        }
+        with (
+            patch.object(StatefulProxyClient, "list_tools", discover),
+            patch.object(
+                module,
+                "_server_startup_timeouts",
+                lambda _items: {"slow": 0.05, "ready": 5.0},
+            ),
+        ):
+            tools, manager, infos = await asyncio.wait_for(
+                _load_tools_from_config(config, progress=progress), timeout=5
+            )
+            # The timed-out attempt is reaped in the background.
+            await asyncio.gather(*module._ABANDONED_ATTEMPTS)
+        try:
+            by_name = {info.name: info for info in infos}
+            assert by_name["ready"].status == "ok"
+            assert by_name["slow"].status == "error"
+            assert "within 0.05s" in (by_name["slow"].error or "")
+            assert "startupTimeout" in (by_name["slow"].error or "")
+            assert isinstance(by_name["slow"].duration_ms, int)
+            assert (progress.mcp_settled, progress.mcp_total) == (2, 2)
+            assert [tool.name for tool in tools] == ["ready_tool"]
+            slow_clients = [c for c in clients if c.transport.server.name == "slow"]
+            assert slow_clients
+            assert not any(client.is_connected() for client in slow_clients)
+        finally:
+            if manager is not None:
+                await manager.cleanup()
+
+    async def test_queue_time_does_not_count_against_the_deadline(
+        self, mcp_servers: MCPServerRegistry
+    ) -> None:
+        """A server waiting for a free slot keeps its full deadline."""
+        from fastmcp.server.providers.proxy import StatefulProxyClient
+
+        from deepagents_code import mcp_tools as module
+
+        for name in ("first", "second"):
+            mcp_servers.register(name, "tool")
+        list_tools = StatefulProxyClient.list_tools
+
+        async def slow_list(client: StatefulProxyClient) -> list[Tool]:
+            await asyncio.sleep(0.2)
+            return await list_tools(client)
+
+        config = {
+            "mcpServers": {name: {"command": "node"} for name in ("first", "second")}
+        }
+        with (
+            patch.object(StatefulProxyClient, "list_tools", slow_list),
+            patch.object(module, "_MCP_LOAD_CONCURRENCY", 1),
+            patch.object(
+                module,
+                "_server_startup_timeouts",
+                lambda _items: {"first": 0.35, "second": 0.35},
+            ),
+        ):
+            _tools, manager, infos = await asyncio.wait_for(
+                _load_tools_from_config(config), timeout=10
+            )
+        if manager is not None:
+            await manager.cleanup()
+
+        assert [info.status for info in infos] == ["ok", "ok"]
+
+    async def test_slow_cancellation_does_not_delay_expiry_or_hold_the_slot(
+        self, mcp_servers: MCPServerRegistry
+    ) -> None:
+        """Expiry frees the slot at once, and the abandoned cleanup still finishes."""
+        from fastmcp.server.providers.proxy import StatefulProxyClient
+
+        from deepagents_code import mcp_tools as module
+
+        for name in ("stuck", "next"):
+            mcp_servers.register(name, "tool")
+        list_tools = StatefulProxyClient.list_tools
+        next_listed = asyncio.Event()
+        overlapped: list[bool] = []
+
+        async def stubborn(client: StatefulProxyClient) -> list[Tool]:
+            if client.transport.server.name != "stuck":
+                next_listed.set()
+                return await list_tools(client)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # Still unwinding: the next server must already have the slot.
+                try:
+                    await asyncio.wait_for(next_listed.wait(), timeout=20)
+                    overlapped.append(True)
+                except TimeoutError:
+                    overlapped.append(False)
+            return []
+
+        config = {
+            "mcpServers": {name: {"command": "node"} for name in ("stuck", "next")}
+        }
+        with (
+            patch.object(StatefulProxyClient, "list_tools", stubborn),
+            patch.object(module, "_MCP_LOAD_CONCURRENCY", 1),
+            patch.object(
+                module,
+                "_server_startup_timeouts",
+                lambda _items: {"stuck": 0.05, "next": 30.0},
+            ),
+        ):
+            _tools, manager, infos = await asyncio.wait_for(
+                _load_tools_from_config(config), timeout=30
+            )
+            await asyncio.gather(*module._ABANDONED_ATTEMPTS)
+        if manager is not None:
+            await manager.cleanup()
+
+        by_name = {info.name: info for info in infos}
+        assert by_name["stuck"].status == "error"
+        assert by_name["next"].status == "ok"
+        assert overlapped == [True]
+
+    async def test_resources_opened_after_the_grace_period_are_closed(
+        self,
+    ) -> None:
+        """Resources an attempt opens after its grace period are still closed."""
+        from contextlib import AsyncExitStack
+
+        from deepagents_code import mcp_tools as module
+
+        owned = AsyncExitStack()
+        early_closed = asyncio.Event()
+        late_closed = asyncio.Event()
+        release = asyncio.Event()
+
+        async def close_early() -> None:
+            early_closed.set()
+
+        async def close_late() -> None:
+            late_closed.set()
+
+        async def attempt_body() -> None:
+            owned.push_async_callback(close_early)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await release.wait()
+                owned.push_async_callback(close_late)
+
+        attempt = asyncio.create_task(attempt_body())
+        await asyncio.sleep(0)
+        with patch.object(module, "_MCP_REAP_TIMEOUT", 0.05):
+            module._abandon_attempt(attempt, owned)
+            await asyncio.wait_for(early_closed.wait(), timeout=5)
+            assert not late_closed.is_set()
+            release.set()
+            await asyncio.wait_for(late_closed.wait(), timeout=5)
+            await asyncio.gather(*module._ABANDONED_ATTEMPTS)
+
+    async def test_cancelling_the_load_does_not_wait_on_a_stubborn_attempt(
+        self, mcp_servers: MCPServerRegistry
+    ) -> None:
+        """Cancellation propagates after a bounded wait; late cleanup continues."""
+        from fastmcp.server.providers.proxy import StatefulProxyClient
+
+        from deepagents_code import mcp_tools as module
+
+        mcp_servers.register("stuck", "tool")
+        listing = asyncio.Event()
+        release = asyncio.Event()
+
+        async def stubborn(_client: StatefulProxyClient) -> list[Tool]:
+            listing.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await release.wait()
+            return []
+
+        with (
+            patch("deepagents_code.mcp_tools._check_stdio_server"),
+            patch.object(StatefulProxyClient, "list_tools", stubborn),
+            patch.object(module, "_MCP_REAP_TIMEOUT", 0.05),
+            patch.object(
+                module, "_server_startup_timeouts", lambda _i: {"stuck": 30.0}
+            ),
+        ):
+            load = asyncio.create_task(
+                _load_tools_from_config({"mcpServers": {"stuck": {"command": "node"}}})
+            )
+            await asyncio.wait_for(listing.wait(), timeout=10)
+            load.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(load, timeout=5)
+            assert module._ABANDONED_ATTEMPTS
+            release.set()
+            await asyncio.gather(*module._ABANDONED_ATTEMPTS)
+
+    async def test_load_does_not_wait_for_a_stubborn_attempt(
+        self, mcp_servers: MCPServerRegistry
+    ) -> None:
+        """The final list is published while an abandoned attempt still unwinds."""
+        from fastmcp.server.providers.proxy import StatefulProxyClient
+
+        from deepagents_code import mcp_tools as module
+
+        mcp_servers.register("stuck", "tool")
+        release = asyncio.Event()
+
+        async def stubborn(_client: StatefulProxyClient) -> list[Tool]:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await release.wait()
+            return []
+
+        with (
+            patch("deepagents_code.mcp_tools._check_stdio_server"),
+            patch.object(StatefulProxyClient, "list_tools", stubborn),
+            patch.object(
+                module, "_server_startup_timeouts", lambda _i: {"stuck": 0.05}
+            ),
+        ):
+            _tools, manager, infos = await asyncio.wait_for(
+                _load_tools_from_config({"mcpServers": {"stuck": {"command": "node"}}}),
+                timeout=10,
+            )
+            assert infos[0].status == "error"
+            assert module._ABANDONED_ATTEMPTS
+            release.set()
+            await asyncio.gather(*module._ABANDONED_ATTEMPTS)
+        if manager is not None:
+            await manager.cleanup()
+
+
+def test_server_info_round_trips_through_the_status_payload() -> None:
+    info = MCPServerInfo(
+        name="notion",
+        transport="http",
+        tools=(MCPToolInfo("search", "Search pages", {"type": "object"}),),
+        uses_oauth=True,
+        duration_ms=412,
+    )
+
+    restored = MCPServerInfo.from_payload(json.loads(json.dumps(asdict(info))))
+
+    assert restored == info
+    assert restored.duration_ms == 412

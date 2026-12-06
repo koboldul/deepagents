@@ -5,7 +5,6 @@ import logging
 import os
 import sys
 import warnings
-from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -15,18 +14,18 @@ from unittest.mock import Mock, patch
 
 import pytest
 from deepagents.backends.filesystem import FilesystemBackend
-from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langgraph.errors import GraphInterrupt
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Iterator, Mapping
 
     from deepagents.backends.sandbox import SandboxBackendProtocol
     from langchain.agents.middleware.human_in_the_loop import InterruptOnConfig
     from langchain.agents.middleware.types import AgentMiddleware, AgentState
     from langchain.messages import ToolCall
+    from langchain_core.language_models import BaseChatModel
     from langgraph.prebuilt.tool_node import ToolCallRequest
     from langgraph.runtime import Runtime
 
@@ -55,6 +54,7 @@ from deepagents_code.agent import (
     get_available_agent_names,
     get_system_prompt,
     list_agents,
+    load_async_subagents,
 )
 from deepagents_code.config import runtime_state
 from deepagents_code.configuration.interpreter import InterpreterConfig
@@ -480,7 +480,7 @@ def test_goal_criteria_project_backend_rejects_symlink_escape(
     (outside / "secret.txt").write_text("secret")
     try:
         (project_root / "escape").symlink_to(outside, target_is_directory=True)
-    except (NotImplementedError, OSError):
+    except NotImplementedError, OSError:
         pytest.skip("platform does not support directory symlinks")
 
     backend, _ = _capture_project_criteria_backend(
@@ -497,7 +497,7 @@ def _request_with_context(
     context: object,
     *,
     store: object | None = None,
-) -> "ToolCallRequest":
+) -> ToolCallRequest:
     return cast(
         "ToolCallRequest",
         SimpleNamespace(runtime=SimpleNamespace(context=context, store=store)),
@@ -644,7 +644,7 @@ def test_typed_autonomous_mode_requires_live_store_key() -> None:
 
 def _request_with_state(
     state: object, context: object, store: object
-) -> "ToolCallRequest":
+) -> ToolCallRequest:
     return cast(
         "ToolCallRequest",
         SimpleNamespace(
@@ -1152,7 +1152,7 @@ _EXECUTE_TOOL_CALL = cast(
 )
 
 
-def _execute_runtime(context: object) -> "Runtime[Any]":
+def _execute_runtime(context: object) -> Runtime[Any]:
     return cast("Runtime[Any]", SimpleNamespace(context=context))
 
 
@@ -1844,6 +1844,38 @@ class TestGetSystemPromptFilesystemTools:
 
         assert "`edit_file` over" in prompt
         assert "`write_file` over" in prompt
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+@pytest.mark.parametrize("cli_name", ["dcode", "deepagents-code", "dcode-dev"])
+def test_plugin_discovery_uses_invoked_cli_name(
+    interactive: bool, cli_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server prompt preserves the client's CLI name in either mode."""
+    import deepagents_code.config as config_mod
+    from deepagents_code._invocation import invoked_name
+    from deepagents_code.client.launch.server import _build_server_env
+
+    for field in ("launch_langsmith_env", "user_langsmith_env"):
+        monkeypatch.setattr(
+            config_mod._bootstrap_state,
+            field,
+            dict.fromkeys(config_mod._USER_LANGSMITH_ENV_VARS),
+        )
+    monkeypatch.delenv(_env_vars.INVOKED_AS, raising=False)
+    monkeypatch.setattr(sys, "argv", [f"/usr/local/bin/{cli_name}"])
+    invoked_name.cache_clear()
+    server_env = _build_server_env()
+
+    monkeypatch.setattr(sys, "argv", ["/site-packages/langgraph_cli/__main__.py"])
+    invoked_name.cache_clear()
+    with patch.dict(os.environ, server_env, clear=True):
+        prompt = get_system_prompt(
+            "test-agent", interactive=interactive, has_tavily=False
+        )
+
+    assert f"this session's CLI command is `{cli_name}`" in prompt
+    assert "`deepagents-plugin-discovery` skill" in prompt
 
 
 class TestGetSystemPromptPlaceholderValidation:
@@ -2632,6 +2664,60 @@ class TestCreateCliAgentMemorySources:
         assert sources == [str(agent_dir / "AGENTS.md")]
 
 
+class TestCreateCliAgentGitAttribution:
+    """`tracing.git_attribution` controls whether git probing middleware runs."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"), [(None, True), ("false", False), ("", False)]
+    )
+    def test_opt_out_omits_git_trace_middleware(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        value: str | None,
+        expected: bool,
+    ) -> None:
+        from deepagents_code import _env_vars
+        from deepagents_code.git_trace import GitTraceMiddleware
+
+        if value is None:
+            monkeypatch.delenv(_env_vars.GIT_ATTRIBUTION, raising=False)
+        else:
+            monkeypatch.setenv(_env_vars.GIT_ATTRIBUTION, value)
+        mock_agent = Mock()
+        mock_agent.with_config.return_value = mock_agent
+        with (
+            patch(
+                "deepagents_code.agent.credentials",
+                TestCreateCliAgentMemoryAutoSave._mock_settings(tmp_path),
+            ),
+            patch("deepagents_code.agent.PluginSkillsMiddleware"),
+            patch(
+                "deepagents_code.agent.create_deep_agent", return_value=mock_agent
+            ) as create,
+            patch(
+                "deepagents._models.init_chat_model",
+                return_value=_make_fake_chat_model(),
+            ),
+        ):
+            create_cli_agent(
+                model="fake-model",
+                assistant_id="test",
+                enable_memory=False,
+                enable_skills=False,
+                enable_shell=False,
+            )
+        kwargs = create.call_args.kwargs
+        stacks = [kwargs["middleware"]] + [
+            subagent.get("middleware", []) for subagent in kwargs["subagents"] or []
+        ]
+        assert stacks
+        assert all(
+            any(isinstance(item, GitTraceMiddleware) for item in stack) is expected
+            for stack in stacks
+        )
+
+
 class TestCreateCliAgentMemoryAutoSave:
     """Test that `memory_auto_save` selects the memory prompt variant."""
 
@@ -3077,6 +3163,22 @@ class TestCreateCliAgentProjectContext:
 
         assert mock_shell.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
 
+    @pytest.mark.parametrize("user_value", [None, "0"])
+    def test_local_shell_marks_commands_as_dcode(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, user_value: str | None
+    ) -> None:
+        """Shell commands carry `DEEPAGENTS_CODE=1` so tools can detect dcode."""
+        if user_value is None:
+            monkeypatch.delenv("DEEPAGENTS_CODE", raising=False)
+        else:
+            monkeypatch.setenv("DEEPAGENTS_CODE", user_value)
+
+        mock_shell, _, _ = self._build_shell_agent(
+            monkeypatch, tmp_path, user_langchain_project=None
+        )
+
+        assert mock_shell.call_args.kwargs["env"]["DEEPAGENTS_CODE"] == "1"
+
     @pytest.mark.parametrize("user_project", ["user-project", ""])
     def test_project_context_restores_user_shell_langchain_project(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, user_project: str
@@ -3130,14 +3232,18 @@ class TestCreateCliAgentProjectContext:
         # Give the two mechanisms different values, so neither one alone can
         # satisfy the assertions below. `LANGSMITH_PROFILE` comes from the
         # launch shell and must win over the project `.env`;
-        # `LANGSMITH_CONFIG_FILE` is set only in the project `.env`.
+        # `LANGSMITH_WORKSPACE_ID` is set only in the project `.env`.
+        # `LANGSMITH_CONFIG_FILE` is denied from a project `.env`, so it must not
+        # reach the shell from there.
         monkeypatch.setattr(
             config_mod, "_GLOBAL_DOTENV_PATH", tmp_path / "missing-global.env"
         )
         launch = dict.fromkeys(config_mod._USER_LANGSMITH_ENV_VARS)
         launch["LANGSMITH_PROFILE"] = "oauth"
         (tmp_path / ".env").write_text(
-            "LANGSMITH_PROFILE=from-dotenv\nLANGSMITH_CONFIG_FILE=/tmp/langsmith.json\n"
+            "LANGSMITH_PROFILE=from-dotenv\n"
+            "LANGSMITH_WORKSPACE_ID=ws-from-dotenv\n"
+            "LANGSMITH_CONFIG_FILE=/tmp/langsmith.json\n"
         )
         monkeypatch.setenv(
             config_mod._USER_LANGSMITH_ENV_CARRIER,
@@ -3158,7 +3264,8 @@ class TestCreateCliAgentProjectContext:
         assert "DEEPAGENTS_CODE_LANGSMITH_API_KEY" not in env
         assert config_mod._USER_LANGSMITH_ENV_CARRIER not in env
         assert env["LANGSMITH_PROFILE"] == "oauth"
-        assert env["LANGSMITH_CONFIG_FILE"] == "/tmp/langsmith.json"
+        assert env["LANGSMITH_WORKSPACE_ID"] == "ws-from-dotenv"
+        assert "LANGSMITH_CONFIG_FILE" not in env
 
     def test_auto_mode_hardens_shell_environment_and_wires_execution_context(
         self,
@@ -5499,7 +5606,39 @@ class TestCreateCliAgentInterpreterWiring:
         assert (
             sum(isinstance(item, _GlmTerminalStallRecovery) for item in middleware) == 1
         )
+        # The empty-truncated-reply guard must wrap GLM recovery (so recovery
+        # retries first) and model retry (so its error is never retried).
+        from deepagents_code.model_retry import CodeModelRetryMiddleware
+        from deepagents_code.output_truncation import (
+            EmptyTruncatedReplyMiddleware,
+            SubagentTruncatedReplyMiddleware,
+        )
+
+        def position(kind: type) -> int:
+            return next(
+                i for i, item in enumerate(middleware) if isinstance(item, kind)
+            )
+
+        guard = position(EmptyTruncatedReplyMiddleware)
+        assert guard < position(_GlmTerminalStallRecovery)
+        assert guard < position(CodeModelRetryMiddleware)
         for subagent in kwargs["subagents"]:
+            stack = subagent["middleware"]
+            guard = next(
+                i
+                for i, item in enumerate(stack)
+                if isinstance(item, SubagentTruncatedReplyMiddleware)
+            )
+            assert guard < next(
+                i
+                for i, item in enumerate(stack)
+                if isinstance(item, _GlmTerminalStallRecovery)
+            )
+            assert guard < next(
+                i
+                for i, item in enumerate(stack)
+                if isinstance(item, CodeModelRetryMiddleware)
+            )
             assert (
                 sum(
                     isinstance(item, _GlmTerminalStallRecovery)
@@ -6311,3 +6450,33 @@ class TestSubagentRetryBudgetResolution:
         with patch("deepagents_code.config.create_model", _fake_create_model):
             _resolve_retry_owned_model("anthropic:claude-haiku-4-5", cli_max_retries)
         return captured
+
+
+class TestLoadAsyncSubagents:
+    """Tests for `load_async_subagents` config parsing."""
+
+    @pytest.mark.parametrize(
+        ("webhook_line", "expected"),
+        [
+            ('webhook = "https://example.com/hook"\n', "https://example.com/hook"),
+            ("", None),
+            ("webhook = 123\n", None),
+            ("webhook = false\n", None),
+        ],
+        ids=["set", "unset", "integer", "boolean"],
+    )
+    def test_webhook_passthrough(
+        self, tmp_path: Path, webhook_line: str, expected: str | None
+    ) -> None:
+        """A string `webhook` is passed through; an absent one is omitted."""
+        config = tmp_path / "config.toml"
+        config.write_text(
+            "[async_subagents.researcher]\n"
+            'description = "Research agent"\n'
+            'graph_id = "agent"\n' + webhook_line
+        )
+
+        [agent] = load_async_subagents(config)
+
+        assert agent.get("webhook") == expected
+        assert ("webhook" in agent) is (expected is not None)

@@ -15,27 +15,21 @@ from acp import (
     PromptResponse,
     SetSessionConfigOptionResponse,
     SetSessionModeResponse,
-    audio_block,
-    image_block,
     run_agent as run_acp_agent,
     schema as _acp_schema,
-    start_edit_tool_call,
-    start_tool_call,
-    text_block,
-    tool_content,
-    tool_diff_content,
-    update_agent_message,
-    update_tool_call,
 )
 from acp.exceptions import RequestError
 from acp.schema import (
+    AcpMcpServer,
     AgentCapabilities,
     AgentMessageChunk,
     AgentPlanUpdate,
     AgentThoughtChunk,
     AudioContentBlock,
     ClientCapabilities,
+    ContentToolCallContent,
     EmbeddedResourceContentBlock,
+    FileEditToolCallContent,
     HttpMcpServer,
     ImageContentBlock,
     Implementation,
@@ -50,6 +44,8 @@ from acp.schema import (
     SessionModeState,
     SseMcpServer,
     TextContentBlock,
+    ToolCallLocation,
+    ToolCallProgress,
     ToolCallStart,
     ToolCallUpdate,
     ToolKind,
@@ -62,15 +58,12 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot
 
 from deepagents_acp.utils import (
-    contains_dangerous_patterns,
     convert_audio_block_to_content_blocks,
     convert_embedded_resource_block_to_content_blocks,
     convert_image_block_to_content_blocks,
     convert_resource_block_to_content_blocks,
     convert_text_block_to_content_blocks,
-    extract_command_types,
     format_execute_result,
-    truncate_execute_command_for_display,
 )
 
 if TYPE_CHECKING:
@@ -87,10 +80,10 @@ if TYPE_CHECKING:
 SessionConfigOption: Any = getattr(_acp_schema, "SessionConfigOption", None)
 """Compatibility alias for the optional ACP `SessionConfigOption` wrapper."""
 
-McpServer: TypeAlias = HttpMcpServer | SseMcpServer | McpServerStdio
+McpServer: TypeAlias = HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio
 """Type alias for ACP MCP server configuration variants."""
 
-_MCP_SERVER_TYPES = (HttpMcpServer, SseMcpServer, McpServerStdio)
+_MCP_SERVER_TYPES = (HttpMcpServer, SseMcpServer, AcpMcpServer, McpServerStdio)
 """Runtime MCP server classes used to detect legacy positional `new_session` calls."""
 
 _ACP_MODE_METADATA_KEY = "acp_mode"
@@ -144,15 +137,15 @@ def _content_block(
     block_type = block.get("type")
     if block_type == "text":
         text = block.get("text")
-        return text_block(text) if isinstance(text, str) and text else None
+        return TextContentBlock(type="text", text=text) if isinstance(text, str) and text else None
     data = block.get("base64")
     mime_type = block.get("mime_type")
     if not (isinstance(data, str) and isinstance(mime_type, str)):
         return None
     if block_type == "image":
-        return image_block(data, mime_type, uri=block.get("url"))
+        return ImageContentBlock(type="image", data=data, mime_type=mime_type, uri=block.get("url"))
     if block_type == "audio":
-        return audio_block(data, mime_type)
+        return AudioContentBlock(type="audio", data=data, mime_type=mime_type)
     return None
 
 
@@ -191,13 +184,15 @@ def _content_updates(
     block ordering and block-type support cannot drift between them. Live
     chunks carry no message ID; replay passes the persisted one.
     """
+    if message.additional_kwargs.get("lc_source") == "local_context":
+        return []
     updates: list[AgentMessageChunk | AgentThoughtChunk] = []
     for block in message.content_blocks:
         if reasoning := _visible_reasoning(block):
             updates.append(
                 AgentThoughtChunk(
                     session_update="agent_thought_chunk",
-                    content=text_block(reasoning),
+                    content=TextContentBlock(type="text", text=reasoning),
                     message_id=message_id,
                 )
             )
@@ -274,6 +269,7 @@ class AgentServerACP(ACPAgent):
         self._allowed_command_types: dict[
             str, set[tuple[str, str | None]]
         ] = {}  # Track allowed command types per session
+        self._allowed_execute_commands: dict[str, set[tuple[AgentSessionContext, str]]] = {}
 
     def on_connect(self, conn: Client) -> None:
         """Store the client connection for sending session updates."""
@@ -391,7 +387,7 @@ class AgentServerACP(ACPAgent):
             config_options=config_options,
         )
 
-    async def load_session(
+    async def load_session(  # ty: ignore[invalid-method-override]  # Keep our public positional order; the ACP router calls by keyword
         self,
         cwd: str,
         session_id: str,
@@ -427,7 +423,7 @@ class AgentServerACP(ACPAgent):
             config_options=self._build_config_options(session_id) or None,
         )
 
-    async def set_session_mode(
+    async def set_session_mode(  # ty: ignore[invalid-method-override]  # Keep our public positional order; the ACP router calls by keyword
         self,
         mode_id: str,
         session_id: str,
@@ -511,7 +507,9 @@ class AgentServerACP(ACPAgent):
 
     async def _log_text(self, session_id: str, text: str) -> None:
         """Send a text message update to the client."""
-        update = update_agent_message(text_block(text))
+        update = AgentMessageChunk(
+            session_update="agent_message_chunk", content=TextContentBlock(type="text", text=text)
+        )
         await self._conn.session_update(session_id=session_id, update=update, source="DeepAgent")
 
     def _all_tasks_completed(self, plan: list[dict[str, Any]]) -> bool:
@@ -686,7 +684,8 @@ class AgentServerACP(ACPAgent):
         if tool_name == "read_file" and isinstance(tool_args, dict):
             path = tool_args.get("file_path")
             title = f"Read `{path}`" if path else tool_name
-            return start_tool_call(
+            return ToolCallStart(
+                session_update="tool_call",
                 tool_call_id=tool_id,
                 title=title,
                 kind=tool_kind,
@@ -701,21 +700,25 @@ class AgentServerACP(ACPAgent):
 
             # Only create diff if we have both old and new strings
             if path and old_string and new_string:
-                diff_content = tool_diff_content(
+                diff_content = FileEditToolCallContent(
+                    type="diff",
                     path=path,
                     new_text=new_string,
                     old_text=old_string,
                 )
-                return start_edit_tool_call(
+                return ToolCallStart(
+                    session_update="tool_call",
                     tool_call_id=tool_id,
                     title=title,
-                    path=path,
-                    content=diff_content,
-                    # This is silly but for some reason content isn't passed through
-                    extra_options=[diff_content],
+                    kind="edit",
+                    status="pending",
+                    content=[diff_content],
+                    locations=[ToolCallLocation(path=path)],
+                    raw_input={"path": path, "content": diff_content},
                 )
             # Fallback to generic tool call if data incomplete
-            return start_tool_call(
+            return ToolCallStart(
+                session_update="tool_call",
                 tool_call_id=tool_id,
                 title=title,
                 kind=tool_kind,
@@ -725,7 +728,8 @@ class AgentServerACP(ACPAgent):
         if tool_name == "write_file" and isinstance(tool_args, dict):
             path = tool_args.get("file_path")
             title = f"Write `{path}`" if path else tool_name
-            return start_tool_call(
+            return ToolCallStart(
+                session_update="tool_call",
                 tool_call_id=tool_id,
                 title=title,
                 kind=tool_kind,
@@ -734,7 +738,8 @@ class AgentServerACP(ACPAgent):
             )
         if tool_name == "execute" and isinstance(tool_args, dict):
             command = tool_args.get("command", "")
-            return start_tool_call(
+            return ToolCallStart(
+                session_update="tool_call",
                 tool_call_id=tool_id,
                 title=command or "Execute command",
                 kind=tool_kind,
@@ -742,7 +747,8 @@ class AgentServerACP(ACPAgent):
                 raw_input=tool_args,
             )
         title = tool_name
-        return start_tool_call(
+        return ToolCallStart(
+            session_update="tool_call",
             tool_call_id=tool_id,
             title=title,
             kind=tool_kind,
@@ -846,6 +852,8 @@ class AgentServerACP(ACPAgent):
         message: Any,
     ) -> None:
         """Replay one persisted user message."""
+        if message.additional_kwargs.get("lc_source") == "local_context":
+            return
         for block in _content_blocks(message):
             await self._conn.session_update(
                 session_id=session_id,
@@ -910,10 +918,15 @@ class AgentServerACP(ACPAgent):
             )
         await self._conn.session_update(
             session_id=session_id,
-            update=update_tool_call(
+            update=ToolCallProgress(
+                session_update="tool_call_update",
                 tool_call_id=message.tool_call_id,
                 status="failed" if message.status == "error" else "completed",
-                content=[tool_content(text_block(content))],
+                content=[
+                    ContentToolCallContent(
+                        type="content", content=TextContentBlock(type="text", text=content)
+                    )
+                ],
             ),
             source="DeepAgent",
         )
@@ -921,6 +934,7 @@ class AgentServerACP(ACPAgent):
     def _forget_session(self, session_id: str) -> None:
         """Discard state created while validating a session."""
         self._session_cwds.pop(session_id, None)
+        self._allowed_execute_commands.pop(session_id, None)
         if self._agent_session_id == session_id:
             self._agent = None
             self._agent_session_id = None
@@ -942,7 +956,7 @@ class AgentServerACP(ACPAgent):
             self._agent = self._agent_factory(context)
         self._agent_session_id = session_id
 
-    async def prompt(  # noqa: C901, PLR0912, PLR0915  # Complex streaming protocol handler with many branches
+    async def prompt(  # noqa: C901, PLR0912, PLR0915  # ty: ignore[invalid-method-override]  # Complex streaming handler; keeps public positional order, ACP calls by keyword
         self,
         prompt: list[
             TextContentBlock
@@ -1092,10 +1106,16 @@ class AgentServerACP(ACPAgent):
                             )
                         else:
                             formatted_content = str(content)
-                        update = update_tool_call(
+                        update = ToolCallProgress(
+                            session_update="tool_call_update",
                             tool_call_id=tool_call_id,
                             status="completed",
-                            content=[tool_content(text_block(formatted_content))],
+                            content=[
+                                ContentToolCallContent(
+                                    type="content",
+                                    content=TextContentBlock(type="text", text=formatted_content),
+                                )
+                            ],
                         )
                         await self._conn.session_update(
                             session_id=session_id, update=update, source="DeepAgent"
@@ -1136,6 +1156,28 @@ class AgentServerACP(ACPAgent):
                     current_state = None
 
         return PromptResponse(stop_reason="end_turn")
+
+    def _execute_permission_key(
+        self, session_id: str, tool_args: object
+    ) -> tuple[AgentSessionContext, str] | None:
+        """Identify an exact execute request in its current ACP session context."""
+        if not isinstance(tool_args, dict) or session_id not in self._session_cwds:
+            return None
+        command = tool_args.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return None
+        context = AgentSessionContext(
+            cwd=self._session_cwds[session_id],
+            mode=self._session_modes.get(session_id, "auto"),
+            model=self._session_models.get(session_id),
+        )
+        try:
+            arguments = json.dumps(tool_args, sort_keys=True, allow_nan=False)
+            if json.loads(arguments) != tool_args:
+                return None
+        except (TypeError, ValueError):
+            return None
+        return context, arguments
 
     async def _handle_interrupts(  # noqa: C901, PLR0912, PLR0915  # Complex HITL permission handling with many branches
         self,
@@ -1181,32 +1223,19 @@ class AgentServerACP(ACPAgent):
                                 user_decisions.append({"type": "approve"})
                                 continue
 
-                    if session_id in self._allowed_command_types:
-                        if tool_name == "execute" and isinstance(tool_args, dict):
-                            command = tool_args.get("command", "")
-
-                            # Never auto-approve commands that contain
-                            # dangerous shell metacharacters (e.g. $(),
-                            # backticks, ;, redirects).  These can smuggle
-                            # arbitrary execution inside an otherwise-safe
-                            # command that the user previously approved.
-                            if not contains_dangerous_patterns(command):
-                                command_types = extract_command_types(command)
-
-                                if command_types:
-                                    # Check if ALL command types are already allowed
-                                    all_allowed = all(
-                                        ("execute", cmd_type)
-                                        in self._allowed_command_types[session_id]
-                                        for cmd_type in command_types
-                                    )
-                                    if all_allowed:
-                                        # Auto-approve this command
-                                        user_decisions.append({"type": "approve"})
-                                        continue
-                        elif (tool_name, None) in self._allowed_command_types[session_id]:
-                            user_decisions.append({"type": "approve"})
-                            continue
+                    execute_key = (
+                        self._execute_permission_key(session_id, tool_args)
+                        if tool_name == "execute"
+                        else None
+                    )
+                    allowed = (
+                        execute_key in self._allowed_execute_commands.get(session_id, set())
+                        if tool_name == "execute"
+                        else (tool_name, None) in self._allowed_command_types.get(session_id, set())
+                    )
+                    if allowed:
+                        user_decisions.append({"type": "approve"})
+                        continue
 
                     # Create a title for the permission request
                     if tool_name == "write_todos":
@@ -1226,26 +1255,9 @@ class AgentServerACP(ACPAgent):
                         title = f"Write `{file_path}`"
                     elif tool_name == "execute" and isinstance(tool_args, dict):
                         command = tool_args.get("command", "")
-                        # Truncate long commands for display
-                        display_command = truncate_execute_command_for_display(command=command)
-                        title = f"Execute: `{display_command}`" if command else "Execute command"
+                        title = f"Execute: `{command}`" if command else "Execute command"
                     else:
                         title = tool_name
-
-                    desc = tool_name
-                    if tool_name == "execute" and isinstance(tool_args, dict):
-                        command = tool_args.get("command", "")
-                        command_types = extract_command_types(command)
-                        if command_types:
-                            # Create a descriptive name based on the command types
-                            if len(command_types) == 1:
-                                desc = f"`{command_types[0]}`"
-                            else:
-                                # Show all unique command types
-                                unique_types = list(
-                                    dict.fromkeys(command_types)
-                                )  # Preserve order, remove duplicates
-                                desc = ", ".join(f"`{ct}`" for ct in unique_types)
 
                     # Create permission options
                     options = [
@@ -1259,12 +1271,19 @@ class AgentServerACP(ACPAgent):
                             name="Reject",
                             kind="reject_once",
                         ),
-                        PermissionOption(
-                            option_id="approve_always",
-                            name=f"Always allow {desc} commands",
-                            kind="allow_always",
-                        ),
                     ]
+                    if tool_name != "execute" or execute_key is not None:
+                        options.append(
+                            PermissionOption(
+                                option_id="approve_always",
+                                name=(
+                                    "Always allow this exact command in this session"
+                                    if tool_name == "execute"
+                                    else f"Always allow {tool_name} commands"
+                                ),
+                                kind="allow_always",
+                            )
+                        )
 
                     # Request permission from the client
                     tool_call_update = ToolCallUpdate(
@@ -1279,21 +1298,17 @@ class AgentServerACP(ACPAgent):
                     if response.outcome.outcome == "selected":
                         decision_type = response.outcome.option_id
 
-                        # If rejecting a plan, clear it and provide feedback
+                        if decision_type not in {option.option_id for option in options}:
+                            decision_type = "reject"
                         if decision_type == "approve_always":
-                            if session_id not in self._allowed_command_types:
-                                self._allowed_command_types[session_id] = set()
-                            if tool_name == "execute":
-                                command = tool_args.get("command", "")
-                                command_types = extract_command_types(command)
-                                if command_types:
-                                    for cmd_type in command_types:
-                                        self._allowed_command_types[session_id].add(
-                                            ("execute", cmd_type)
-                                        )
-                            else:
-                                self._allowed_command_types[session_id].add((tool_name, None))
-                            # Approve this command
+                            if tool_name == "execute" and execute_key is not None:
+                                self._allowed_execute_commands.setdefault(session_id, set()).add(
+                                    execute_key
+                                )
+                            elif tool_name != "execute":
+                                self._allowed_command_types.setdefault(session_id, set()).add(
+                                    (tool_name, None)
+                                )
                             user_decisions.append({"type": "approve"})
                         elif tool_name == "write_todos" and decision_type == "reject":
                             await self._clear_plan(session_id)

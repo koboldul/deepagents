@@ -1,7 +1,7 @@
 # Files
 
-- [Agent Client Protocol Integration](acp.md) - Explains how deepagents-acp projects a LangGraph agent into an ACP stdio server, including session-scoped graph construction, streaming, permissions, cancellation, and optional durable recovery. It also describes dcode's ACP launcher and its separate tool, policy, and checkpoint ownership.
-- [GitHub Action Integration](github-action.md) - Run one bounded, non-interactive dcode task from a GitHub Actions job. Documents the public action contract, credential and workspace handoff, memory cache lifecycle, and headless tool controls.
-- [MCP Servers, Trust, OAuth, and Tool Execution](mcp.md) - How dcode discovers, trust-gates, connects, and authenticates MCP servers, and how it normalizes, bounds, and reports MCP tool calls across primary and delegated agents.
-- [Sandbox Provider Integrations](sandbox-partners.md) - Explains dcode and Talon remote sandbox-provider discovery, provisioning, ownership, and routing, and distinguishes those execution capabilities from host-resident integrations and QuickJS middleware.
-- [Talon Runtime Integration](talon.md) - Operator guide to starting and configuring the experimental Talon 0.0.9 runtime, including checkpoint URIs, Slack and sender pairing, persistent schedules, sandbox selection, and security limits.
+- [Agent Client Protocol Integration](acp.md) - How the generic Deep Agents ACP adapter maps editor sessions to LangGraph, and how dcode supplies policy, tools, MCP authority, and fenced durable persistence.
+- [GitHub Action Integration](github-action.md) - Run one bounded, headless dcode task from a GitHub Actions job. Covers the composite action contract, published deepagents-code runtime boundary, safety controls, state lifecycle, and verification.
+- [Model Context Protocol Integration](mcp.md) - Configure and operate Talon Model Context Protocol servers, including reload behavior, managed configuration updates, OAuth authorization, and safe credential persistence.
+- [Sandbox Partner Integrations](sandbox-partners.md) - Compatibility and lifecycle boundaries for dcode's optional remote sandbox adapters and the separate QuickJS JavaScript REPL middleware. Covers provider ownership, QuickJS persistence and recovery, bridge bypasses, and operational limits.
+- [Talon Runtime Integration](talon.md) - Experimental single-operator host for Deep Agents channels, schedules, durable graph checkpoints, and separately archived conversation history. Documents Talon's bootstrap contract and checkpoint-first, retryable archive lifecycle.

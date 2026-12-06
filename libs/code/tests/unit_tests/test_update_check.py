@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import gc
 import json
 import logging
@@ -19,8 +20,15 @@ import threading
 import time
 import tomllib
 import warnings
-from collections.abc import Iterator, Mapping, Sequence  # noqa: TC003
+from collections.abc import (  # noqa: TC003
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import contextmanager, nullcontext, suppress
+from functools import partial
 from itertools import starmap
 from pathlib import Path
 from typing import TextIO
@@ -36,7 +44,9 @@ from deepagents_code.extras_info import ExtrasIntrospectionError, installed_extr
 from deepagents_code.update_check import (
     CACHE_TTL,
     ExtraInstallOutcome,
+    ExtraRemovalOutcome,
     InstallMethod,
+    InstallOutcome,
     ShadowedDcode,
     ToolRequirementIntrospectionError,
     _extract_release_times,
@@ -82,8 +92,10 @@ from deepagents_code.update_check import (
     mark_startup_auto_update_failed,
     mark_update_notified,
     mark_version_seen,
+    perform_dependency_refresh,
     perform_install_extra,
     perform_install_package,
+    perform_uninstall_extra,
     perform_upgrade,
     read_installed_distribution_version,
     release_prerelease_pins,
@@ -93,6 +105,7 @@ from deepagents_code.update_check import (
     should_defer_startup_auto_update_for_resume,
     should_notify_update,
     should_skip_startup_auto_update_after_failure,
+    startup_auto_update_was_deferred,
     update_install_lock,
     upgrade_install_command,
 )
@@ -122,7 +135,11 @@ def _reset_dotenv_tracking() -> None:
 
 def _shell_arg(value: str) -> str:
     """Quote one expected shell argument for the host platform."""
-    return subprocess.list2cmdline([value]) if os.name == "nt" else shlex.quote(value)
+    return (
+        subprocess.list2cmdline([value])
+        if update_check_module._is_windows()
+        else shlex.quote(value)
+    )
 
 
 def _split_shell_command(command: str) -> list[str]:
@@ -223,7 +240,7 @@ def _posix_pid_is_running(pid: int) -> bool:
     try:
         if stat_path.read_text(encoding="utf-8").split()[2] == "Z":
             return False
-    except (IndexError, OSError):
+    except IndexError, OSError:
         pass
     try:
         os.kill(pid, 0)
@@ -2189,51 +2206,64 @@ class TestUpdateLogs:
                 "deepagents_code.update_check._upgrade_install_argv",
                 return_value=_python_argv("print('ok')"),
             ),
+            patch("deepagents_code.update_check._is_windows", return_value=False),
+            patch("deepagents_code.update_check._upgrade_python", return_value=None),
+            patch(
+                "deepagents_code.update_check.release_prerelease_pins", return_value=[]
+            ),
+            patch(
+                "deepagents_code.update_check.read_installed_distribution_version",
+                return_value="2.0.0",
+            ),
         ):
-            success, output, _installed = await perform_upgrade(log_path=log_path)
+            success, output, _installed = await perform_upgrade(
+                log_path=log_path, target_version="2.0.0"
+            )
 
         assert success is True
         assert output == "ok"
 
-    async def test_perform_upgrade_falls_back_when_receipt_introspection_fails(
-        self,
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ExtrasIntrospectionError("metadata unreadable"),
+            ToolRequirementIntrospectionError("receipt unreadable"),
+        ],
+    )
+    async def test_perform_upgrade_refuses_unpreservable_install_options(
+        self, error: Exception
     ) -> None:
-        """Receipt failures must not block the upgrade — fall back to bare.
-
-        Dropping extras is bad, but silently keeping the user pinned to an
-        old version is worse. The fallback path runs the bare upgrade
-        command rather than refusing the upgrade outright.
-        """
+        """Unreadable options must not be discarded by a bare upgrade."""
+        notice = AsyncMock()
         with (
-            patch("deepagents_code.update_check.__version__", "1.0.0"),
             patch(
                 "deepagents_code.update_check.detect_install_method",
                 return_value="uv",
             ),
+            patch("deepagents_code.update_check._is_windows", return_value=False),
+            patch("deepagents_code.update_check._upgrade_python", return_value=None),
             patch(
-                "deepagents_code.extras_info.installed_extra_names",
-                side_effect=ExtrasIntrospectionError("metadata unreadable"),
+                "deepagents_code.update_check.release_prerelease_pins", return_value=[]
+            ),
+            patch(
+                "deepagents_code.update_check._upgrade_install_argv",
+                side_effect=error,
             ),
             patch(
                 "deepagents_code.update_check._run_install_subprocess",
                 new_callable=AsyncMock,
-                return_value=(True, ""),
             ) as run_mock,
         ):
-            success, _output, _installed = await perform_upgrade()
+            success, output, installed = await perform_upgrade(
+                target_version="2.0.0", on_notice=notice
+            )
 
-        assert success is True
-        run_mock.assert_awaited_once()
-        await_args = run_mock.await_args
-        assert await_args is not None
-        assert await_args.args[0] == (
-            "uv",
-            "--no-config",
-            "tool",
-            "install",
-            "-U",
-            "deepagents-code",
-        )
+        assert success is False
+        assert installed is None
+        assert str(error) in output
+        assert "existing installation was left unchanged" in output
+        notice.assert_awaited_once_with(output)
+        run_mock.assert_not_awaited()
 
     def test_dependency_refresh_dry_run_ignores_phantom_metadata_extras(
         self, tmp_path, monkeypatch
@@ -2428,7 +2458,7 @@ class TestUpdateInstallLock:
                 try:
                     proc.stdin.close()
                     proc.wait(timeout=30)
-                except (OSError, subprocess.TimeoutExpired):
+                except OSError, subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=30)
 
@@ -2651,11 +2681,22 @@ class TestUpdateInstallLock:
         lock, and every later attempt in the session reports a phantom
         concurrent install. Without the log that is undiagnosable.
         """
+
+        # A real lock would also call the failing release from its destructor,
+        # leaking the lock and emitting an unraisable-exception warning.
+        class FailingReleaseLock:
+            def __init__(self, lock_file: str, **_kwargs: object) -> None:
+                self.lock_file = lock_file
+
+            def acquire(self) -> None:
+                pass
+
+            def release(self) -> None:
+                msg = "unlock failed"
+                raise OSError(msg)
+
         with (
-            patch(
-                "filelock.FileLock.release",
-                side_effect=OSError("unlock failed"),
-            ),
+            patch("filelock.FileLock", FailingReleaseLock),
             caplog.at_level(logging.WARNING, logger="deepagents_code.update_check"),
             update_install_lock() as holding,
         ):
@@ -2680,6 +2721,7 @@ class TestUpdateInstallLock:
         assert "filelock is unavailable" in caplog.text
 
 
+@pytest.mark.usefixtures("posix_host")
 class TestUpgradeInstallCommand:
     """Direct coverage for the receipt-aware unpinned-upgrade command builder.
 
@@ -2763,11 +2805,7 @@ class TestUpgradeInstallCommand:
                 constraints_path=tmp_path / "pins.txt",
                 prerelease_strategy="if-necessary-or-explicit",
             )
-        expected_path = (
-            subprocess.list2cmdline([str(tmp_path / "pins.txt")])
-            if os.name == "nt"
-            else shlex.quote(str(tmp_path / "pins.txt"))
-        )
+        expected_path = _shell_arg(str(tmp_path / "pins.txt"))
         assert f"--constraints {expected_path}" in cmd
         assert "--prerelease if-necessary-or-explicit" in cmd
         assert "--prerelease allow" not in cmd
@@ -2836,12 +2874,29 @@ class TestUpgradeInstallCommand:
                 "deepagents-code --with langchain-custom"
             )
 
+    def test_python_override_preserves_receipt_options(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A migration overrides the receipt's interpreter, not its selections."""
+        _write_uv_receipt(
+            tmp_path,
+            '{ name = "deepagents-code", extras = ["quickjs"] }, '
+            '{ name = "langchain-custom" }',
+            python="3.13",
+        )
+        monkeypatch.setattr(sys, "prefix", str(tmp_path))
+
+        args = shlex.split(upgrade_install_command(version="2.0.0", python="3.14"))
+
+        assert args[args.index("--python") + 1] == "3.14"
+        assert "deepagents-code[quickjs]==2.0.0" in args
+        assert args[args.index("--with") + 1] == "langchain-custom"
+
     def test_propagates_extras_introspection_error(self, tmp_path, monkeypatch) -> None:
         """Unreadable extras metadata propagates rather than silently dropping.
 
-        `perform_upgrade` catches this and falls back to the bare command, but
-        the builder itself must surface the failure so that decision stays at
-        the caller, matching the docstring's documented contract.
+        `perform_upgrade` refuses the upgrade rather than dropping extras;
+        the builder surfaces the failure for that safe caller decision.
         """
         _write_uv_receipt(tmp_path, '{ name = "deepagents-code" }')
         monkeypatch.setattr("sys.prefix", str(tmp_path))
@@ -2867,7 +2922,7 @@ class TestUpgradeInstallCommand:
         508-invalid extra name. Since the extras here come from the
         distribution's own metadata, such a name signals malformed metadata —
         the builder re-raises it as `ExtrasIntrospectionError` so `perform_upgrade`
-        handles it through its typed fallback rather than relying on a broad
+        refuses the upgrade through its typed error handling rather than a broad
         `ValueError` catch that could also mask an unrelated builder bug.
         """
         _write_uv_receipt(tmp_path, '{ name = "deepagents-code" }')
@@ -2884,6 +2939,106 @@ class TestUpgradeInstallCommand:
             pytest.raises(ExtrasIntrospectionError),
         ):
             upgrade_install_command()
+
+
+class TestPythonMigrationIntegration:
+    """The upstream migration uses the fork's structured install launcher."""
+
+    @pytest.fixture
+    def migration_uv(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> AsyncMock:
+        _write_uv_receipt(
+            tmp_path,
+            '{ name = "deepagents-code", extras = ["openai", "quickjs"] }, '
+            '{ name = "langchain-custom" }',
+            python="3.13",
+        )
+        monkeypatch.setattr(sys, "prefix", str(tmp_path))
+        monkeypatch.setattr(update_check, "detect_install_method", lambda: "uv")
+        monkeypatch.setattr(update_check, "_is_windows", lambda: False)
+        monkeypatch.setattr(update_check, "_upgrade_python", lambda _version: "3.14")
+        monkeypatch.setattr(
+            update_check, "_read_migrated_distribution_version", lambda: "2.0.0"
+        )
+        run = AsyncMock(return_value=(True, "installed"))
+        monkeypatch.setattr(update_check, "_run_install_subprocess", run)
+        return run
+
+    async def test_migration_preserves_receipt_and_uses_guarded_argv(
+        self, migration_uv: AsyncMock
+    ) -> None:
+        notices: list[str] = []
+
+        result = await perform_upgrade(
+            target_version="2.0.0",
+            include_prereleases=False,
+            on_notice=notices.append,
+        )
+
+        assert result == (True, "installed", "2.0.0")
+        assert len(notices) == 1
+        assert "Updating to Python 3.14" in notices[0]
+        migration_uv.assert_awaited_once()
+        call = migration_uv.await_args
+        assert call is not None
+        assert call.args[0] == (
+            "uv",
+            "--no-config",
+            "tool",
+            "install",
+            "-U",
+            "--python",
+            "3.14",
+            "deepagents-code[openai,quickjs]==2.0.0",
+            "--with",
+            "langchain-custom",
+        )
+        assert call.kwargs["max_seconds"] > update_check._UPGRADE_TIMEOUT
+
+    async def test_cancelled_migration_reports_recovery(
+        self, migration_uv: AsyncMock
+    ) -> None:
+        notices: list[str] = []
+        migration_uv.side_effect = asyncio.CancelledError
+
+        with pytest.raises(asyncio.CancelledError):
+            await perform_upgrade(
+                target_version="2.0.0",
+                include_prereleases=False,
+                on_notice=notices.append,
+            )
+
+        assert "interrupted" in notices[-1]
+        assert update_check._PYTHON_MIGRATION_INSTALL_COMMAND in notices[-1]
+
+    def test_migrated_readback_uses_curated_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        project.joinpath("pyproject.toml").write_text("[project]\nname='test'\n")
+        monkeypatch.chdir(project)
+        monkeypatch.setenv("PYTHONPATH", str(project))
+        monkeypatch.setenv("UV_INDEX_URL", "https://project.invalid")
+        monkeypatch.setattr(
+            config_module, "_project_dotenv_applied_keys", lambda: frozenset()
+        )
+        monkeypatch.setattr(update_check.model_config, "DEFAULT_STATE_DIR", tmp_path)
+        monkeypatch.setattr(sys, "prefix", str(tmp_path / "tool"))
+
+        with patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, "2.0.0\n"),
+        ) as run:
+            assert update_check._read_migrated_distribution_version() == "2.0.0"
+
+        args = run.call_args.args[0]
+        environment = run.call_args.kwargs["env"]
+        assert args[1] == "-I"
+        assert run.call_args.kwargs["cwd"] == (tmp_path / "install").resolve()
+        assert "PYTHONPATH" not in environment
+        assert "UV_INDEX_URL" not in environment
 
 
 class TestParseDependencyChanges:
@@ -2906,6 +3061,7 @@ class TestDependencyRefreshSupported:
     """`dependency_refresh_supported` gates the dependency-only refresh."""
 
 
+@pytest.mark.usefixtures("posix_host")
 class TestInstallExtraCommand:
     """`install_extra_command` builds the promoted install-script string."""
 
@@ -3166,6 +3322,7 @@ class TestEditableExtraHint:
         assert "[fireworks]" in editable_extra_hint("fireworks")
 
 
+@pytest.mark.usefixtures("posix_host")
 class TestInstallPackageCommand:
     """`install_package_command` builds a uv tool package install string."""
 
@@ -3334,6 +3491,7 @@ class TestInstallPackageCommand:
             )
 
 
+@pytest.mark.usefixtures("posix_host")
 class TestPerformInstallExtra:
     """`perform_install_extra` execution paths."""
 
@@ -3365,7 +3523,7 @@ class TestPerformInstallExtra:
             "deepagents_code.update_check.detect_install_method",
             return_value=method,
         ):
-            success, output, _safe = await perform_install_extra("quickjs")
+            success, output, _safe, _deferred = await perform_install_extra("quickjs")
         assert success is False
         assert needle in output
         assert "ToolRequirementIntrospectionError" not in output
@@ -3391,7 +3549,7 @@ class TestPerformInstallExtra:
                 return_value=_python_argv("print('ok')"),
             ),
         ):
-            success, output, _safe = await perform_install_extra(
+            success, output, _safe, _deferred = await perform_install_extra(
                 "quickjs", log_path=log_path
             )
         assert success is True
@@ -3407,7 +3565,7 @@ class TestPerformInstallExtra:
                 return_value="uv",
             ),
             patch(
-                "deepagents_code.update_check.shutil.which",
+                "deepagents_code.update_check._resolve_trusted_path_executable",
                 return_value="/usr/bin/uv",
             ),
             patch(
@@ -3415,7 +3573,7 @@ class TestPerformInstallExtra:
                 return_value=frozenset(),
             ),
         ):
-            success, output, _safe = await perform_install_extra("quickjs")
+            success, output, _safe, _deferred = await perform_install_extra("quickjs")
         assert success is False
         assert "ToolRequirementIntrospectionError" in output
         assert "non-table requirement" in output
@@ -3430,7 +3588,7 @@ class TestPerformInstallExtra:
                 return_value="uv",
             ),
             patch(
-                "deepagents_code.update_check.shutil.which",
+                "deepagents_code.update_check._resolve_trusted_path_executable",
                 return_value="/usr/bin/uv",
             ),
             patch(
@@ -3438,7 +3596,7 @@ class TestPerformInstallExtra:
                 return_value=nullcontext(False),
             ),
             patch(
-                "deepagents_code.update_check._install_extra_uv_tool_command",
+                "deepagents_code.update_check._install_extra_uv_tool_argv",
                 command,
             ),
             patch("deepagents_code.update_check._run_install_subprocess", run),
@@ -3489,7 +3647,7 @@ class TestPerformInstallExtra:
             ),
             patch("deepagents_code.update_check._run_install_subprocess", run),
         ):
-            success, output, _safe = await perform_install_extra("quickjs")
+            success, output, _safe, _deferred = await perform_install_extra("quickjs")
 
         assert (success, output) == (True, "installed")
         assert events == ["acquire", "command", "run", "release"]
@@ -3515,6 +3673,7 @@ class TestEditablePackageHint:
     """`editable_package_hint` names the package without a raw `uv` command."""
 
 
+@pytest.mark.usefixtures("posix_host")
 class TestPerformInstallPackage:
     """`perform_install_package` execution paths."""
 
@@ -3537,7 +3696,7 @@ class TestPerformInstallPackage:
                 return_value=_python_argv("print('ok')"),
             ),
         ):
-            success, output = await perform_install_package(
+            success, output, _deferred = await perform_install_package(
                 "langchain-custom", log_path=log_path
             )
         assert success is True
@@ -3572,7 +3731,9 @@ class TestPerformInstallPackage:
             ),
             caplog.at_level(logging.WARNING, logger="deepagents_code.update_check"),
         ):
-            success, output = await perform_install_package("langchain-custom")
+            success, output, _deferred = await perform_install_package(
+                "langchain-custom"
+            )
         assert success is False
         assert "ExtrasIntrospectionError" in output
         assert "metadata unreadable" in output
@@ -3606,7 +3767,9 @@ class TestPerformInstallPackage:
             ),
             caplog.at_level(logging.WARNING, logger="deepagents_code.update_check"),
         ):
-            success, output = await perform_install_package("langchain-custom")
+            success, output, _deferred = await perform_install_package(
+                "langchain-custom"
+            )
         assert success is False
         assert "ToolRequirementIntrospectionError" in output
         assert "non-table requirement" in output
@@ -3628,7 +3791,9 @@ class TestPerformInstallPackage:
             ),
             patch("deepagents_code.update_check.__version__", "not-a-version"),
         ):
-            success, output = await perform_install_package("langchain-custom")
+            success, output, _deferred = await perform_install_package(
+                "langchain-custom"
+            )
         assert success is False
         assert "ValueError" in output
         assert "Invalid deepagents-code version" in output
@@ -3643,17 +3808,19 @@ class TestPerformInstallPackage:
                 return_value="uv",
             ),
             patch(
-                "deepagents_code.update_check.shutil.which",
+                "deepagents_code.update_check._resolve_trusted_path_executable",
                 return_value="/usr/bin/uv",
             ),
             patch(
                 "deepagents_code.update_check.update_install_lock",
                 return_value=nullcontext(False),
             ),
-            patch("deepagents_code.update_check.install_package_command", command),
+            patch("deepagents_code.update_check._install_package_argv", command),
             patch("deepagents_code.update_check._run_install_subprocess", run),
         ):
-            success, output = await perform_install_package("langchain-custom")
+            success, output, _deferred = await perform_install_package(
+                "langchain-custom"
+            )
 
         assert success is False
         assert "already running" in output
@@ -3697,10 +3864,251 @@ class TestPerformInstallPackage:
             ),
             patch("deepagents_code.update_check._run_install_subprocess", run),
         ):
-            success, output = await perform_install_package("langchain-custom")
+            success, output, _deferred = await perform_install_package(
+                "langchain-custom"
+            )
 
         assert (success, output) == (True, "installed")
         assert events == ["acquire", "command", "run", "release"]
+
+
+class TestWindowsInstallDeferral:
+    """On Windows, uv cannot replace the running `dcode.exe` and deletes the env."""
+
+    @pytest.fixture
+    def windows_uv(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+        _write_uv_receipt(
+            tmp_path,
+            '{ name = "deepagents-code", extras = ["ollama"] }, '
+            '{ name = "langchain-custom" }',
+            python="3.13",
+        )
+        monkeypatch.setattr(update_check.sys, "prefix", str(tmp_path))
+        monkeypatch.setattr(update_check, "_is_windows", lambda: True)
+        monkeypatch.setattr(update_check, "detect_install_method", lambda: "uv")
+        monkeypatch.setattr(
+            update_check, "_resolve_trusted_path_executable", lambda _name: "uv.exe"
+        )
+        monkeypatch.setattr(
+            update_check, "update_install_lock", lambda: nullcontext(True)
+        )
+        monkeypatch.setattr(
+            update_check, "read_installed_distribution_version", lambda: "1.0.0"
+        )
+        monkeypatch.setattr(
+            "deepagents_code.config._is_editable_install", lambda: False
+        )
+        run = AsyncMock(return_value=(True, "installed"))
+        monkeypatch.setattr(update_check, "_run_install_subprocess", run)
+        return run
+
+    @pytest.mark.parametrize(
+        ("perform", "requirement"),
+        [
+            (
+                partial(perform_install_extra, "quickjs"),
+                f"deepagents-code[ollama,quickjs]=={__version__}",
+            ),
+            (
+                partial(perform_install_package, "six"),
+                f"deepagents-code[ollama]=={__version__}",
+            ),
+            (partial(perform_uninstall_extra, "ollama"), "deepagents-code==1.0.0"),
+            (perform_dependency_refresh, f"deepagents-code[ollama]=={__version__}"),
+        ],
+        ids=["install-extra", "install-package", "uninstall-extra", "refresh"],
+    )
+    async def test_install_prints_command_instead_of_running_it(
+        self,
+        windows_uv: AsyncMock,
+        perform: Callable[
+            ..., Awaitable[InstallOutcome | ExtraInstallOutcome | ExtraRemovalOutcome]
+        ],
+        requirement: str,
+    ) -> None:
+        """Nothing runs; the guidance names the receipt-preserving uv command."""
+        outcome = await perform()
+
+        assert outcome.success is False
+        assert outcome.deferred is True
+        windows_uv.assert_not_awaited()
+        guidance, command = outcome.output.split("your shell: ")
+        assert "Nothing was installed. Quit every dcode session" in guidance
+        args = shlex.split(command)
+        assert args[:4] == ["uv", "--no-config", "tool", "install"]
+        assert requirement in args
+        assert args[args.index("--python") + 1] == "3.13"
+        assert "langchain-custom" in args
+        # cmd.exe would pass single quotes on to uv as part of the requirement.
+        assert "'" not in command
+
+    async def test_absent_extra_does_not_require_uv(
+        self, windows_uv: AsyncMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        resolve = MagicMock(return_value=None)
+        monkeypatch.setattr(update_check, "_resolve_trusted_path_executable", resolve)
+
+        outcome = await perform_uninstall_extra("missing-provider")
+
+        assert outcome.success is False
+        assert outcome.extra_was_absent is True
+        assert "not installed" in outcome.output
+        resolve.assert_not_called()
+        windows_uv.assert_not_awaited()
+
+    async def test_selected_extra_requires_trusted_uv(
+        self, windows_uv: AsyncMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            update_check, "_resolve_trusted_path_executable", lambda _name: None
+        )
+
+        outcome = await perform_uninstall_extra("ollama")
+
+        assert outcome.success is False
+        assert outcome.extra_was_absent is False
+        assert "not found in a trusted PATH location" in outcome.output
+        windows_uv.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("python", "pins", "include_prereleases", "prereleases_allowed"),
+        [
+            (None, [], None, False),
+            ("3.14", ["deepagents==0.7.0a7"], None, True),
+            ("3.14", ["deepagents==0.7.0a7"], False, False),
+        ],
+        ids=["same-python", "python-migration", "explicit-stable"],
+    )
+    async def test_upgrade_defers_with_receipt_and_migration_context(
+        self,
+        windows_uv: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+        python: str | None,
+        pins: list[str],
+        include_prereleases: bool | None,
+        prereleases_allowed: bool,
+    ) -> None:
+        monkeypatch.setattr(update_check, "__version__", "1.0.0")
+        monkeypatch.setattr(update_check, "_upgrade_python", lambda _version: python)
+        monkeypatch.setattr(
+            update_check, "release_prerelease_pins", lambda _version: pins
+        )
+        notices: list[str] = []
+        deferred = MagicMock()
+
+        success, output, installed = await perform_upgrade(
+            target_version="2.0.0",
+            include_prereleases=include_prereleases,
+            on_notice=notices.append,
+            on_migration_deferred=deferred,
+        )
+
+        assert (success, installed) == (False, None)
+        deferred.assert_called_once_with()
+        assert notices == [output]
+        args = shlex.split(output.split("your shell: ", 1)[1])
+        assert args[:4] == ["uv", "--no-config", "tool", "install"]
+        assert args[args.index("--python") + 1] == (python or "3.13")
+        assert "deepagents-code[ollama]==2.0.0" in args
+        assert args[args.index("--with") + 1] == "langchain-custom"
+        assert ("--prerelease" in args) is prereleases_allowed
+        assert "--constraints" not in args
+        windows_uv.assert_not_awaited()
+
+    async def test_upgrade_receipt_failure_prints_copyable_recovery(
+        self,
+        windows_uv: AsyncMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        tmp_path.joinpath("uv-receipt.toml").unlink()
+        monkeypatch.setattr(update_check, "_upgrade_python", lambda _version: "3.14")
+
+        success, output, installed = await perform_upgrade(
+            target_version="2.0.0", include_prereleases=False
+        )
+
+        assert (success, installed) == (False, None)
+        command, reminder = output.split("your shell: ", 1)[1].splitlines()
+        args = shlex.split(command)
+        assert args[:4] == ["uv", "--no-config", "tool", "install"]
+        assert "deepagents-code==2.0.0" in args
+        assert args[args.index("--python") + 1] == "3.14"
+        assert "reselect extras and added packages" in reminder
+        windows_uv.assert_not_awaited()
+
+    @pytest.mark.usefixtures("windows_uv")
+    def test_dry_run_command_is_quoted_for_cmd_and_powershell(self) -> None:
+        """The dry run's display command works in cmd.exe and PowerShell."""
+        python = r"C:\Program Files\Python314\python.exe"
+
+        command = dependency_refresh_dry_run_command(version="1.0.0", python=python)
+
+        assert f'--python "{python}"' in command
+        assert '"deepagents-code[ollama]==1.0.0"' in command
+        assert "'" not in command
+        args = shlex.split(command)
+        assert args[:6] == [
+            "uv",
+            "--no-config",
+            "pip",
+            "install",
+            "--dry-run",
+            "--python",
+        ]
+        assert args[6:10] == [
+            python,
+            "-U",
+            "deepagents-code[ollama]==1.0.0",
+            "langchain-custom",
+        ]
+
+    @pytest.mark.usefixtures("windows_uv")
+    def test_expanding_paths_offer_literal_shell_commands(self) -> None:
+        python = r"C:\Users\O'Brien\$HOME\%PATH%! caret^\python.exe"
+        command = update_check._format_command(
+            ("uv", "--python", python, "deepagents-code[ollama]==1.0.0")
+        )
+
+        lines = command.splitlines()
+        powershell = lines[lines.index("PowerShell:") + 1].strip()
+        cmd = lines[lines.index("cmd.exe:") + 1].strip()
+        assert "'" + python.replace("'", "''") + "'" in powershell
+        encoded = cmd.rsplit(" ", 1)[1]
+        assert base64.b64decode(encoded).decode("utf-16le") == (
+            f"{powershell}; exit $LASTEXITCODE"
+        )
+
+    @pytest.mark.skipif(os.name != "nt", reason="requires native Windows shells")
+    def test_expanding_paths_round_trip_through_windows_shells(self) -> None:
+        python = r"C:\Users\O'Brien\$HOME\%PATH%! caret^\python.exe"
+        command = update_check._format_command(
+            (
+                sys.executable,
+                "-c",
+                "import json,sys; print(json.dumps(sys.argv[1]))",
+                python,
+            )
+        )
+        lines = command.splitlines()
+        powershell_command = lines[lines.index("PowerShell:") + 1].strip()
+        cmd_command = lines[lines.index("cmd.exe:") + 1].strip()
+        powershell = shutil.which("pwsh") or shutil.which("powershell")
+        assert powershell is not None
+
+        for shell in (
+            [powershell, "-NoProfile", "-Command", powershell_command],
+            [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/v:on", "/c", cmd_command],
+        ):
+            result = subprocess.run(
+                shell,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout) == python
 
 
 class TestRunInstallSubprocessFailureModes:
@@ -3934,6 +4342,7 @@ class TestRunInstallSubprocessFailureModes:
         explicit_config = tmp_path / "hostile-uv.toml"
         explicit_config.write_text("also invalid = [\n")
         monkeypatch.setenv("UV_CONFIG_FILE", str(explicit_config))
+        monkeypatch.setenv("UV_NO_CONFIG", "false")
         executable = shutil.which("uv")
         assert executable is not None
 
@@ -4178,6 +4587,9 @@ class TestRunInstallSubprocessFailureModes:
         proc = MagicMock()
         job = MagicMock(spec=_WindowsJobObject)
         order: list[str] = []
+        executable = _test_executable()
+        install_directory = Path.cwd()
+        environment = {"PATH": "trusted"}
 
         def create_process(
             *_args: str,
@@ -4196,6 +4608,16 @@ class TestRunInstallSubprocessFailureModes:
         with (
             patch.object(update_check_module.os, "name", "nt"),
             patch.object(
+                update_check_module,
+                "_install_subprocess_directory",
+                return_value=install_directory,
+            ),
+            patch.object(
+                update_check_module,
+                "_install_subprocess_environment",
+                return_value=environment,
+            ),
+            patch.object(
                 update_check_module.asyncio,
                 "create_subprocess_exec",
                 side_effect=create_process,
@@ -4207,14 +4629,18 @@ class TestRunInstallSubprocessFailureModes:
             ) as assign,
         ):
             result = await update_check_module._start_install_process(
-                (_test_executable(), "--version")
+                (executable, "--version")
             )
 
-        assert create.await_args is not None
-        assert create.await_args.args[0] == _test_executable()
-        assert (
-            create.call_args.kwargs["creationflags"]
-            == update_check_module._WINDOWS_CREATE_SUSPENDED
+        create.assert_awaited_once_with(
+            executable,
+            "--version",
+            cwd=install_directory,
+            env=environment,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.DEVNULL,
+            creationflags=update_check_module._WINDOWS_CREATE_SUSPENDED,
         )
         assign.assert_awaited_once_with(proc)
         assert result == (proc, job)
@@ -4978,6 +5404,18 @@ class TestStartupAutoUpdateFailureCooldown:
         assert data["seen_version"] == "1.0.0"
         assert "startup_auto_update_failed_version" not in data
         assert "startup_auto_update_failed_at" not in data
+        assert "startup_auto_update_deferred" not in data
+
+    def test_deferral_is_recorded_per_version(self, state_file) -> None:  # noqa: ARG002
+        """A deferral marker names its version and is replaced by a failure."""
+        mark_startup_auto_update_failed("2.0.0", deferred=True)
+        assert startup_auto_update_was_deferred("2.0.0") is True
+        assert startup_auto_update_was_deferred("2.0.1") is False
+        # A deferral is retried once sole, so it starts no cooldown.
+        assert should_skip_startup_auto_update_after_failure("2.0.0") is False
+
+        mark_startup_auto_update_failed("2.0.0")
+        assert startup_auto_update_was_deferred("2.0.0") is False
 
     def test_clear_ignores_different_version(self, state_file) -> None:
         """Clearing a different version leaves the failure marker intact."""

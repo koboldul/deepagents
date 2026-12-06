@@ -17,17 +17,20 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import quote
 
-from deepagents_code._env_vars import SERVER_ENV_PREFIX
+from deepagents_code._env_vars import INVOKED_AS, SERVER_ENV_PREFIX
+from deepagents_code._invocation import invoked_name
 from deepagents_code._paths import (
     DEEPAGENTS_HOME_ENV,
     DEFAULT_PROFILE_MARKER_ENV,
     PATHS,
     export_profile_env,
 )
+from deepagents_code._startup_error import startup_error_from_output
 from deepagents_code.config import (
     _INHERITED_PYTHONPATH_ENV,
     _USER_LANGSMITH_ENV_CARRIER,
@@ -36,7 +39,7 @@ from deepagents_code.config import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Iterator, Mapping
     from typing import IO
 
     from deepagents_code._posix_shell import _SyncPosixOwnerGuard
@@ -75,6 +78,16 @@ teardown before dcode escalates; `TestFlushBudget` guards that margin.
 
 _SIGKILL_TIMEOUT = 2
 """Seconds to wait for the group/process to exit after SIGKILL."""
+
+_ABANDONED_START_GRACE = 0.5
+"""Graceful-exit window for a server whose startup was abandoned.
+
+A server that never reached its caller holds no runs, checkpoints, or traces
+worth flushing. Uvicorn answers SIGTERM by waiting for in-flight requests, so a
+server still building its graph (for example, connecting to remote MCP
+servers) would hold the full `_SHUTDOWN_TIMEOUT`. This window still lets an
+idle server, and descendants such as stdio MCP servers, exit on SIGTERM.
+"""
 
 _WINDOWS_CREATE_NEW_PROCESS_GROUP = 0x00000200
 """Windows creation flag required for targeted console control signals.
@@ -250,6 +263,9 @@ def generate_langgraph_json(
         config["env"] = env_file
     if checkpointer_path:
         config["checkpointer"] = {"path": checkpointer_path}
+        from deepagents_code.thread_ownership import OWNER_KEY
+
+        config.setdefault("http", {})["configurable_headers"] = {"include": [OWNER_KEY]}
 
     output_path = Path(output_dir) / "langgraph.json"
     output_path.write_text(json.dumps(config, indent=2))
@@ -300,6 +316,10 @@ def _scoped_env_overrides(
 # ---------------------------------------------------------------------------
 
 
+class ServerStartupTimeoutError(RuntimeError):
+    """The server did not finish starting before the health-check deadline."""
+
+
 async def wait_for_server_healthy(
     url: str,
     *,
@@ -317,11 +337,12 @@ async def wait_for_server_healthy(
             we fail fast instead of waiting for the timeout.
         read_log: Optional callable returning log file contents (for
             error messages on early exit).
-        local: Use a shorter poll interval for local servers.
+        local: Connect directly and use a shorter poll interval for local servers.
 
     Raises:
+        ModelConfigError: If startup reports missing credentials or a provider package.
         RuntimeError: If the server doesn't become healthy in time.
-    """
+    """  # noqa: DOC502  # recovery error types are reconstructed from subprocess output
     import httpx
 
     poll_interval = (
@@ -332,7 +353,7 @@ async def wait_for_server_healthy(
     last_status: int | None = None
     last_exc: Exception | None = None
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(trust_env=not local) as client:
         while time.monotonic() < deadline:
             if process and process.poll() is not None:
                 output = read_log() if read_log else ""
@@ -342,7 +363,8 @@ async def wait_for_server_healthy(
                     if summary:
                         msg += f": {summary}"
                     msg += f"\n{output[-_LOG_TAIL_CHARS:]}"
-                raise RuntimeError(msg)
+                error = startup_error_from_output(output, msg)
+                raise error
 
             try:
                 resp = await client.get(health_url, timeout=2)
@@ -362,7 +384,16 @@ async def wait_for_server_healthy(
         msg += f" (last status: {last_status})"
     elif last_exc is not None:
         msg += f" (last error: {last_exc})"
-    raise RuntimeError(msg)
+    output = read_log() if read_log else ""
+    summary = _extract_startup_error_marker(output)
+    if summary:
+        msg = f"{msg}: {summary}"
+    if output:
+        msg += f"\n{output[-_LOG_TAIL_CHARS:]}"
+    error = startup_error_from_output(output, msg)
+    if type(error) is RuntimeError:
+        error = ServerStartupTimeoutError(msg)
+    raise error
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +446,13 @@ def _build_server_env() -> dict[str, str]:
     export_profile_env(env)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["LANGGRAPH_AUTH_TYPE"] = "noop"
+    # dcode pins `langgraph-api`, so the PyPI upgrade check only costs a network
+    # fetch at startup and logs a `pip install -U` hint users cannot act on.
+    env["LANGGRAPH_NO_VERSION_CHECK"] = "1"
+    # Server output only goes to the log file, and colored logs on Windows need
+    # colorama, which a fresh install no longer pulls in.
+    env["LOG_COLOR"] = "false"
+    env[INVOKED_AS] = invoked_name()
 
     # Capture a launch-time PYTHONPATH before stripping it. Never trust inherited
     # carrier vars: overwrite them only from bootstrap state in this process.
@@ -425,11 +463,11 @@ def _build_server_env() -> dict[str, str]:
     for key in (
         "LANGGRAPH_AUTH",
         "LANGGRAPH_CLOUD_LICENSE_KEY",
-        "LANGSMITH_CONTROL_PLANE_API_KEY",
         "LANGSMITH_TENANT_ID",
         *_SERVER_ENV_DENYLIST,
     ):
         env.pop(key, None)
+    env["LANGSMITH_CONTROL_PLANE_API_KEY"] = ""
 
     if inherited_pythonpath is not None:
         env[_INHERITED_PYTHONPATH_ENV] = inherited_pythonpath
@@ -525,7 +563,7 @@ def _reap_starting_posix_server(process: subprocess.Popen[Any]) -> None:
     """Reap a gated POSIX root that has not executed the server command."""
     try:
         process.wait(timeout=_SIGKILL_TIMEOUT)
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         if process.poll() is None:
             with contextlib.suppress(OSError, ProcessLookupError):
                 process.kill()
@@ -550,6 +588,7 @@ def _spawn_posix_server_process(
     cwd: str,
     env: dict[str, str],
     stdout: int | IO[str] | None,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[subprocess.Popen[Any], _SyncPosixOwnerGuard]:
     """Gate server execution until its process-group watchdog is armed.
 
@@ -558,6 +597,7 @@ def _spawn_posix_server_process(
         cwd: Server working directory.
         env: Exact server environment.
         stdout: Combined stdout/stderr destination.
+        pass_fds: Additional descriptors inherited by the server bootstrap.
 
     Returns:
         The server root and its durable process-group ownership token.
@@ -585,7 +625,7 @@ def _spawn_posix_server_process(
             stdout=stdout,
             stderr=subprocess.STDOUT,
             start_new_session=True,
-            pass_fds=(gate_read_fd,),
+            pass_fds=(gate_read_fd, *pass_fds),
         )
         _close_posix_file_descriptor(gate_read_fd)
         gate_read_fd = None
@@ -647,7 +687,7 @@ def _wait_for_windows_process_exit(
     """
     try:
         process.wait(timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         return process.poll() is not None
     return True
 
@@ -657,6 +697,7 @@ def _terminate_windows_server_process(
     job: _WindowsJobObject | None,
     *,
     graceful: bool = True,
+    grace: float | None = None,
 ) -> None:
     """Terminate and reap an owned Windows server process tree.
 
@@ -668,6 +709,7 @@ def _terminate_windows_server_process(
         process: Root server process.
         job: Kill-on-close Job Object containing the server tree, if assigned.
         graceful: Whether to request Ctrl+Break before forced cleanup.
+        grace: Grace period before forced cleanup, or `None` for the default.
     """
     root_exited = process.poll() is not None
     if graceful and not root_exited:
@@ -678,7 +720,7 @@ def _terminate_windows_server_process(
         else:
             root_exited = _wait_for_windows_process_exit(
                 process,
-                timeout=_SHUTDOWN_TIMEOUT,
+                timeout=_SHUTDOWN_TIMEOUT if grace is None else grace,
             )
 
     job_terminated = False
@@ -772,7 +814,7 @@ def _reap_posix_owned_server_root(process: subprocess.Popen[Any]) -> None:
 
     try:
         process.wait(timeout=_SIGKILL_TIMEOUT)
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         if process.poll() is None:
             logger.warning(
                 "Server process pid=%d survived owned process-group teardown; "
@@ -904,11 +946,13 @@ def _terminate_server_process(
     process: subprocess.Popen[Any],
     windows_job: _WindowsJobObject | None = None,
     posix_owner: _SyncPosixOwnerGuard | None = None,
+    *,
+    grace: float | None = None,
 ) -> None:
     """Terminate the `langgraph dev` server and its descendants.
 
-    Sends SIGTERM, waits `_SHUTDOWN_TIMEOUT` for a graceful exit, then escalates
-    to SIGKILL. On POSIX a retained watchdog control token signals the original
+    Requests graceful shutdown, waits `grace`, then escalates to a hard kill.
+    On POSIX a retained watchdog control token signals the original
     detached process group even after its leader exits; a root-live fallback
     preserves the prior direct `os.killpg` behavior when no token is available.
     On Windows an assigned kill-on-close Job is terminated before bounded root
@@ -920,24 +964,28 @@ def _terminate_server_process(
         windows_job: Windows Job Object owning the server tree, if applicable.
         posix_owner: Watchdog control token owning the original POSIX process
             group, if applicable.
+        grace: Seconds to wait for a graceful exit before the hard kill.
+
+            `None` uses `_SHUTDOWN_TIMEOUT`, read at call time.
     """
+    timeout = _SHUTDOWN_TIMEOUT if grace is None else grace
     pid = process.pid
     if sys.platform == "win32" and windows_job is not None:
         logger.info("Stopping langgraph dev server (pid=%d)", pid)
-        _terminate_windows_server_process(process, windows_job)
+        _terminate_windows_server_process(process, windows_job, grace=grace)
         return
     if sys.platform != "win32" and posix_owner is not None:
         logger.info("Stopping langgraph dev server (pid=%d)", pid)
         process.poll()
         owner_was_alive = posix_owner.is_alive()
-        if not posix_owner.terminate(reap=process.poll):
+        if not posix_owner.terminate(reap=process.poll, grace=grace):
             if process.poll() is None:
                 logger.warning(
                     "POSIX server ownership watchdog for pid=%d exited before "
                     "teardown; falling back to the still-live server root",
                     pid,
                 )
-                _terminate_server_process(process)
+                _terminate_server_process(process, grace=grace)
                 return
             if owner_was_alive:
                 logger.warning(
@@ -971,14 +1019,14 @@ def _terminate_server_process(
                 os, "killpg"
             )
             killpg(pgid, signal.SIGTERM)
-            stopped = _wait_for_process_group_exit(process, pgid, _SHUTDOWN_TIMEOUT)
+            stopped = _wait_for_process_group_exit(process, pgid, timeout)
         else:
             if sys.platform == "win32":
                 _signal_windows_server(process)
             else:
                 process.send_signal(signal.SIGTERM)
             try:
-                process.wait(timeout=_SHUTDOWN_TIMEOUT)
+                process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 stopped = False
             else:
@@ -1103,6 +1151,9 @@ class ServerProcess:
     Env-var management for restarts (e.g. configuration changes requiring a full
     restart) is handled by `_scoped_env_overrides`, keeping this class focused
     on process management.
+
+    On POSIX a parent-owned pipe lets the server root detect owner death,
+    including SIGKILL. Windows retains the existing explicit-stop behavior.
     """
 
     def __init__(
@@ -1141,6 +1192,8 @@ class ServerProcess:
         self._process: subprocess.Popen | None = None
         self._windows_job: _WindowsJobObject | None = None
         self._posix_owner: _SyncPosixOwnerGuard | None = None
+        self._parent_pipe_writer: int | None = None
+        self._parent_pipe_finalizer: weakref.finalize | None = None
         self._temp_dir: tempfile.TemporaryDirectory | None = None
         self._log_file: tempfile.NamedTemporaryFile | None = None  # ty: ignore[invalid-type-form]
         self._env_overrides: dict[str, str] = {}
@@ -1190,7 +1243,7 @@ class ServerProcess:
             # unreachable, so this is defensive. `read_text(errors="replace")`
             # cannot raise `ValueError` for decoding, so the catch stays narrow
             # in practice.
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 logger.warning(
                     "Failed to read server log file %s",
                     self._log_file.name,
@@ -1202,23 +1255,28 @@ class ServerProcess:
         self,
         *,
         timeout: float = _HEALTH_TIMEOUT,  # noqa: ASYNC109
+        after_spawn: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Start the `langgraph dev` server and wait for it to be healthy.
 
         Args:
             timeout: Max seconds to wait for the server to become healthy.
+            after_spawn: Awaited once the subprocess is spawned, before the
+                health check. Lets callers overlap work with server boot that
+                must finish before the health check's imports run.
 
         Raises:
             RuntimeError: If the server fails to start or become healthy.
         """  # noqa: DOC502  # `RuntimeError` propagates from `_start`
         async with self._lifecycle_lock:
-            await self._start(timeout=timeout)
+            await self._start(timeout=timeout, after_spawn=after_spawn)
 
     async def _start(
         self,
         *,
         timeout: float,  # noqa: ASYNC109
         expected_stop_generation: int | None = None,
+        after_spawn: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Start while the caller owns `_lifecycle_lock`.
 
@@ -1227,6 +1285,8 @@ class ServerProcess:
             expected_stop_generation: Generation captured before a restart's
                 stop phase. If synchronous terminal shutdown ran meanwhile,
                 abort instead of resurrecting the subprocess.
+            after_spawn: Awaited once the subprocess is spawned, before the
+                health check.
         """
         try:
             process = self._spawn_process(
@@ -1252,6 +1312,8 @@ class ServerProcess:
             return
         started = False
         try:
+            if after_spawn is not None:
+                await after_spawn()
             await wait_for_server_healthy(
                 self.url,
                 timeout=timeout,
@@ -1273,8 +1335,10 @@ class ServerProcess:
                 # `stop()` error from masking the exception already propagating;
                 # `stop()` is effectively non-raising today, so if it does fire it
                 # signals an unexpected leak — hence `error`, not `warning`.
+                # The server has not built its graph yet, so nothing needs the
+                # full graceful window.
                 try:
-                    await asyncio.to_thread(self.stop)
+                    await asyncio.to_thread(self.stop, grace=_ABANDONED_START_GRACE)
                 except Exception:
                     logger.exception(
                         "Error stopping server during startup cleanup",
@@ -1306,15 +1370,8 @@ class ServerProcess:
                 raise asyncio.CancelledError
             if self._running_locked():
                 return None
-            if (
-                self._process is not None
-                or self._windows_job is not None
-                or self._posix_owner is not None
-            ):
-                # A previous root may have exited while descendants remained in
-                # its owned process tree. Tear that ownership state down before
-                # replacing it.
-                self._stop_process_locked()
+            # Retire the exited generation before replacing its log or writer.
+            self._stop_process_locked()
             self._stopped = False
 
             work_dir = self.config_dir
@@ -1369,34 +1426,67 @@ class ServerProcess:
                 mode="w",
                 encoding="utf-8",
             )
-            creationflags = 0
-            if sys.platform == "win32":
-                from deepagents_code.update_check import (
-                    _WINDOWS_CREATE_SUSPENDED,
-                )
-
-                creationflags = (
-                    _WINDOWS_CREATE_SUSPENDED | _WINDOWS_CREATE_NEW_PROCESS_GROUP
-                )
-            if sys.platform == "win32":
-                self._process = subprocess.Popen(  # noqa: S603
-                    cmd,
-                    cwd=str(work_dir),
-                    env=env,
-                    stdout=self._log_file,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=False,
-                    creationflags=creationflags,
-                )
-                self._windows_job = _assign_windows_server_job_and_resume(self._process)
-            else:
-                self._process, self._posix_owner = _spawn_posix_server_process(
-                    cmd,
-                    cwd=str(work_dir),
-                    env=env,
-                    stdout=self._log_file,
-                )
+            try:
+                self._process = self._launch_process(cmd, work_dir, env)
+            except BaseException:
+                # `_start` has not entered its cleanup block until spawning
+                # returns. Failed launches must release their pipe/log here.
+                self._stop_process_locked()
+                raise
             return self._process
+
+    def _launch_process(
+        self, cmd: list[str], work_dir: Path, env: dict[str, str]
+    ) -> subprocess.Popen:
+        """Launch one generation while the caller owns `_state_lock`.
+
+        Returns:
+            The process owning this generation's server root.
+        """
+        if sys.platform == "win32":
+            from deepagents_code.update_check import _WINDOWS_CREATE_SUSPENDED
+
+            self._process = subprocess.Popen(  # noqa: S603  # argv is built internally
+                cmd,
+                cwd=str(work_dir),
+                env=env,
+                stdout=self._log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=False,
+                creationflags=(
+                    _WINDOWS_CREATE_SUSPENDED | _WINDOWS_CREATE_NEW_PROCESS_GROUP
+                ),
+            )
+            self._windows_job = _assign_windows_server_job_and_resume(self._process)
+            return self._process
+
+        from deepagents_code._session_lock import session_lock_fds
+
+        reader, writer = os.pipe()  # Both ends are non-inheritable by default.
+        self._parent_pipe_writer = writer
+        # Abandoning the manager must not leak its writer. Explicit teardown
+        # invokes this same finalizer so a reused descriptor is never closed twice.
+        self._parent_pipe_finalizer = weakref.finalize(self, os.close, writer)
+        # The session lock keeps the install marked in use while the server
+        # runs, so a migration does not rebuild it underneath.
+        inherited = (reader, *session_lock_fds())
+        try:
+            process, self._posix_owner = _spawn_posix_server_process(
+                [
+                    *cmd[:2],
+                    "deepagents_code.client.launch._server_bootstrap",
+                    ",".join(map(str, inherited)),
+                    str(_SHUTDOWN_TIMEOUT),
+                    *cmd[3:],
+                ],
+                cwd=str(work_dir),
+                env=env,
+                stdout=self._log_file,
+                pass_fds=inherited,
+            )
+            return process
+        finally:
+            os.close(reader)
 
     async def wait_for_graph_ready(
         self,
@@ -1411,8 +1501,58 @@ class ServerProcess:
             timeout: Max seconds to wait for the graph readiness request.
 
         Raises:
+            ModelConfigError: If startup reports missing credentials or a
+                provider package.
             RuntimeError: If the server process exits or the graph endpoint
                 does not return a successful response.
+        """  # noqa: DOC502  # recovery errors are reconstructed from subprocess output
+        await self._wait_for_ready_endpoint(
+            f"/assistants/{quote(graph_name, safe='')}/graph",
+            label=f"Server graph '{graph_name}'",
+            timeout=timeout,
+        )
+
+    async def wait_for_model_ready(
+        self,
+        *,
+        timeout: float = _HEALTH_TIMEOUT,  # noqa: ASYNC109
+    ) -> None:
+        """Wait until the server has resolved the launch model.
+
+        Unlike `wait_for_graph_ready`, this does not wait for MCP discovery or
+        graph assembly. Failures up to model resolution still exit the server
+        with a startup marker and are reported the same way.
+
+        Args:
+            timeout: Max seconds to wait for the model readiness request.
+
+        Raises:
+            ModelConfigError: If startup reports missing credentials or a
+                provider package.
+            RuntimeError: If the server process exits or the model endpoint
+                does not return a successful response.
+        """  # noqa: DOC502  # recovery errors are reconstructed from subprocess output
+        await self._wait_for_ready_endpoint(
+            "/dcode/model", label="Server model", timeout=timeout
+        )
+
+    async def _wait_for_ready_endpoint(
+        self,
+        path: str,
+        *,
+        label: str,
+        timeout: float,  # noqa: ASYNC109
+    ) -> None:
+        """Poll one readiness endpoint, reporting startup markers on failure.
+
+        Args:
+            path: Endpoint path on the server.
+            label: Subject used in error messages.
+            timeout: Max seconds to wait.
+
+        Raises:
+            RuntimeError: If the process exits, the request fails, or the
+                endpoint does not answer successfully in time.
         """
         import httpx
 
@@ -1420,10 +1560,10 @@ class ServerProcess:
             msg = "Server process is not running"
             raise RuntimeError(msg)
 
-        graph_url = f"{self.url}/assistants/{quote(graph_name, safe='')}/graph"
+        url = f"{self.url}{path}"
         deadline = time.monotonic() + timeout
 
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             while time.monotonic() < deadline:
                 if self._process.poll() is not None:
                     msg = f"Server process exited with code {self._process.returncode}"
@@ -1433,11 +1573,12 @@ class ServerProcess:
                         if summary:
                             msg += f": {summary}"
                         msg += f"\n{output[-_LOG_TAIL_CHARS:]}"
-                    raise RuntimeError(msg)
+                    error = startup_error_from_output(output, msg)
+                    raise error
 
                 remaining = max(0.1, deadline - time.monotonic())
                 try:
-                    resp = await client.get(graph_url, timeout=remaining)
+                    resp = await client.get(url, timeout=remaining)
                 except (httpx.TransportError, httpx.TimeoutException, OSError) as exc:
                     output = self._read_log_file()
                     summary = _extract_startup_error_marker(output)
@@ -1447,33 +1588,29 @@ class ServerProcess:
                             f"{self._process.returncode}"
                         )
                     else:
-                        msg = (
-                            f"Server graph '{graph_name}' did not initialize within "
-                            f"{timeout}s"
-                        )
+                        msg = f"{label} did not initialize within {timeout}s"
                     if summary:
                         msg += f": {summary}"
                     if output:
                         msg += f"\n{output[-_LOG_TAIL_CHARS:]}"
-                    raise RuntimeError(msg) from exc
+                    error = startup_error_from_output(output, msg)
+                    raise error from exc
 
                 if resp.status_code == 200:  # noqa: PLR2004
-                    logger.info("Server graph %s is ready at %s", graph_name, self.url)
+                    logger.info("%s is ready at %s", label, self.url)
                     return
 
                 output = self._read_log_file()
-                msg = (
-                    f"Server graph '{graph_name}' failed readiness check "
-                    f"(status: {resp.status_code})"
-                )
+                msg = f"{label} failed readiness check (status: {resp.status_code})"
                 summary = _extract_startup_error_marker(output)
                 if summary:
                     msg += f": {summary}"
                 if output:
                     msg += f"\n{output[-_LOG_TAIL_CHARS:]}"
-                raise RuntimeError(msg)
+                error = startup_error_from_output(output, msg)
+                raise error
 
-        msg = f"Server graph '{graph_name}' did not initialize within {timeout}s"
+        msg = f"{label} did not initialize within {timeout}s"
         raise RuntimeError(msg)
 
     def _stop_process(self) -> None:
@@ -1485,57 +1622,70 @@ class ServerProcess:
         with self._state_lock:
             self._stop_process_locked()
 
-    def _stop_process_locked(self) -> None:
-        """Stop the subprocess while `_state_lock` is held."""
+    def _stop_process_locked(self, *, grace: float | None = None) -> None:
+        """Stop the subprocess while `_state_lock` is held.
+
+        Args:
+            grace: Seconds to wait for a graceful exit before the hard kill.
+
+                `None` uses `_SHUTDOWN_TIMEOUT`.
+        """
         process = self._process
         windows_job = self._windows_job
         posix_owner = self._posix_owner
-
-        if process is not None and (
-            windows_job is not None or posix_owner is not None or process.poll() is None
-        ):
-            _terminate_server_process(process, windows_job, posix_owner)
-            # `_terminate_server_process` is best-effort. If the process is still
-            # alive here (e.g. SIGKILL failed with EPERM), then once we drop the
-            # handle below we can no longer observe or reap this pid, so surface
-            # the still-running process rather than clearing state as if shutdown
-            # succeeded.
-            if process.poll() is None:
-                logger.warning(
-                    "Dropping handle to server pid=%d that is still running; "
-                    "it may be orphaned",
-                    process.pid,
+        try:
+            if process is not None and (
+                windows_job is not None
+                or posix_owner is not None
+                or process.poll() is None
+            ):
+                _terminate_server_process(
+                    process, windows_job, posix_owner, grace=grace
                 )
-        elif windows_job is not None:
-            try:
-                if not windows_job.terminate():
-                    logger.error(
-                        "Failed to close server Job Object without a root process; "
+                if process.poll() is None:
+                    logger.warning(
+                        "Dropping handle to server pid=%d that is still running; "
+                        "it may be orphaned",
+                        process.pid,
+                    )
+            elif windows_job is not None:
+                try:
+                    if not windows_job.terminate():
+                        logger.error(
+                            "Failed to close server Job Object without a root process; "
+                            "descendants may be orphaned"
+                        )
+                except OSError:
+                    logger.exception(
+                        "Failed to terminate server Job Object without a root process; "
                         "descendants may be orphaned"
                     )
-            except OSError:
-                logger.exception(
-                    "Failed to terminate server Job Object without a root process; "
-                    "descendants may be orphaned"
-                )
-        elif posix_owner is not None:
-            owner_was_alive = posix_owner.is_alive()
-            if not posix_owner.terminate():
-                if owner_was_alive:
-                    logger.warning(
-                        "POSIX server ownership watchdog did not complete without "
-                        "a root process; descendants may be orphaned"
-                    )
-                else:
-                    logger.debug(
-                        "POSIX server ownership watchdog already exited without "
-                        "a root process; skipping stale process-group signaling"
-                    )
+            elif posix_owner is not None:
+                owner_was_alive = posix_owner.is_alive()
+                if not posix_owner.terminate(grace=grace):
+                    if owner_was_alive:
+                        logger.warning(
+                            "POSIX server ownership watchdog did not complete without "
+                            "a root process; descendants may be orphaned"
+                        )
+                    else:
+                        logger.debug(
+                            "POSIX server ownership watchdog already exited without "
+                            "a root process; skipping stale process-group signaling"
+                        )
+        finally:
+            self._process = None
+            self._windows_job = None
+            self._posix_owner = None
+            # Keep the writer open until the explicit stop's grace budget ends.
+            if self._parent_pipe_finalizer is not None:
+                self._parent_pipe_finalizer()
+                self._parent_pipe_finalizer = None
+            self._parent_pipe_writer = None
+            self._close_log_file_locked()
 
-        self._process = None
-        self._windows_job = None
-        self._posix_owner = None
-
+    def _close_log_file_locked(self) -> None:
+        """Release the generation's log even when process creation failed."""
         if self._log_file is not None:
             log_path = Path(self._log_file.name)
             try:
@@ -1559,13 +1709,19 @@ class ServerProcess:
                     logger.debug("Failed to clean up log file", exc_info=True)
             self._log_file = None
 
-    def stop(self) -> None:
+    def stop(self, *, grace: float | None = None) -> None:
         """Stop the server process and clean up all resources.
 
         Idempotent and safe to call concurrently. The synchronous state lock
         prevents process teardown and resource cleanup from interleaving, while
         the generation counter prevents an in-flight async restart from
         spawning a replacement after this terminal stop wins the race.
+
+        Args:
+            grace: Seconds to wait for a graceful exit before the hard kill.
+
+                `None` uses `_SHUTDOWN_TIMEOUT`. Only the first call's value
+                applies; later calls wait for that stop to finish.
         """
         with self._state_lock:
             if self._stopped:
@@ -1573,7 +1729,7 @@ class ServerProcess:
             self._stopped = True
             self._stop_generation += 1
 
-            self._stop_process_locked()
+            self._stop_process_locked(grace=grace)
 
             if self._temp_dir is not None:
                 try:

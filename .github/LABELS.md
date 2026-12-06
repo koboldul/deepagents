@@ -56,7 +56,7 @@ Package and integration labels are additive: title edits do not remove them. `pr
 
 `topic:async-subagents`, `topic:backends`, `topic:filesystem`, `topic:harness-profiles`, `topic:mcp`, `topic:memory`, `topic:middleware`, `topic:models`, `topic:multimodal`, `topic:performance`, `topic:prompts`, `topic:sandboxes`, `topic:skills`, `topic:streaming`, `topic:subagents`, `topic:tracing`. Any number may apply.
 
-Two signals feed them, both additive. A topic is never removed, so a maintainer's hand-applied topic survives. Issue classification runs on `opened` only, so a removed topic is not re-added by a later edit:
+Two signals feed them, both additive. Automation never removes a topic, so a maintainer's hand-applied topic survives. For PRs, human topic removals are strong negative evidence, not permanent vetoes. On later pushes, the configured topic classifier may re-add a removed topic only when the latest push's diff introduces substantive topic-specific changes. It receives the removal history, topic descriptions, and PR title/body as context; mechanical edits and incidental file touches do not justify re-adding. A human re-add clears the removal, but bot changes do not. Reopenings without a new push, unavailable classification, oversized diffs, and divergent histories preserve the removal. This applies only to `topic:*`; size, title, and package labeling are unchanged. PR reclassification uses the same `labeling` environment and provider configuration as issue classification. Issue classification runs on `opened` only, so a removed topic is not re-added by a later edit:
 
 - **Changed modules** (`topicFileRules`): a PR touching `middleware/subagents.py` gets `topic:subagents` (and `topic:middleware`, since the whole middleware dir maps too); `backends/sandbox.py` gets `topic:backends` and `topic:sandboxes`; `mcp_*.py` gets `topic:mcp`. Rules name a *module*, not a package, so the label means the diff actually touched that subject.
 - **Issue wording**: `openai/gpt-oss-20b`, an open-weight production model available on Groq's Developer plan, classifies an issue's title and body against the cached `.github/topic-labels.json` manifest. PRs receive automatic topic labels from changed modules only.
@@ -126,7 +126,7 @@ For PRs, `typeToLabel` in `pr-labeler-config.json` maps the title's commit type:
 | `ci` | `type:ci` |
 | `chore` | `type:chore` |
 | `revert` | `type:revert` |
-| `release` | `auto:release-pr` (from `releaseLabel`, not `typeToLabel` — see [`auto:*`](#auto---lifecycle-and-release-automation)) |
+| `release` | `auto:release-pr` (from `releaseLabel`, not `typeToLabel` — see [`auto:*`](#auto--lifecycle-and-release-automation)) |
 
 The `!` marker immediately before `:` (for example, `feat(sdk)!:` or `feat!:`) adds `type:breaking` (`breakingLabel` in the config) alongside the work type. The label parser does not recognize `feat!(sdk):`. A recognized title edit replaces stale managed type labels and removes the breaking label when `!` is dropped; unrecognized titles preserve the previous classification. Live labeling, backfill, and release PR labeling share this behavior. Scope/file labels remain additive. Newly created type labels receive descriptions from `labelDescriptions` in the same config.
 
@@ -140,7 +140,7 @@ Each unblocks a gate that is otherwise red. Every one is read-only and must be c
 | --- | --- |
 | `ci:skip-title-lint` | `pr_lint.yml` Conventional Commits title check |
 | `ci:allow-scope-mismatch` | `pr_scope_file_check.yml` (title scope vs changed package dirs) |
-| `ci:allow-lockfile-release` | `release_please_scope_check.yml` lockfile scope check |
+| `ci:allow-lockfile-release` | `release_please_scope_check.yml` multi-package release scope check (the name predates lockfile exclusion) |
 | `ci:ack-markdown` | `markdown_file_check.yml` (non-`docs` PR adds `.md` files) |
 | `ci:ack-readme` | `project_readme_check.yml` (non-`docs` PR edits a project README) |
 | `ci:ack-release-deps` | `check_release_deps.yml`, `check_sdk_pin.yml` dependency freshness |

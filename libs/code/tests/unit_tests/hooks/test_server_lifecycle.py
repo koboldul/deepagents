@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import shlex
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NotRequired
@@ -63,6 +66,7 @@ from deepagents_code.hooks.server_middleware import (
     _invocation_id,
     _invoke_hook,
     _session_gate,
+    _SessionHookGate,
     _tool_result_error,
     operation_hook_responses,
 )
@@ -99,6 +103,7 @@ class _PublicHookState(AgentState[Any]):
     against `ServerHooksState` so it cannot silently drift.
     """
 
+    _hooks_session_gate: NotRequired[_SessionHookGate | None]
     _hooks_stop_continuation_count: NotRequired[int]
     _hooks_pre_tool_outcomes: NotRequired[dict[str, Any]]
     _hooks_pending_post_tools: NotRequired[dict[str, int | None]]
@@ -126,6 +131,10 @@ def _hook_state_subagent(*, name: str, content: str) -> CompiledSubAgent:
 
     def finish(_state: _PublicHookState) -> dict[str, Any]:
         return {
+            "_hooks_session_gate": {
+                "snapshot_id": name,
+                "events": frozenset({HookEvent.PRE_TOOL_USE.value}),
+            },
             "_hooks_stop_continuation_count": 1,
             "_hooks_pre_tool_outcomes": {name: {"behavior": "none", "context": []}},
             "_hooks_pending_post_tools": {name: 1},
@@ -381,6 +390,192 @@ def test_pretool_deny_blocks_tool_through_real_graph(
     assert "blocked by policy" in str(denied[0].content)
 
 
+@pytest.mark.filterwarnings(
+    "ignore:`langchain.mcp` is in beta:langchain_core._api.LangChainBetaWarning"
+)
+@pytest.mark.parametrize("original_name", ["slack_send_message", "send_" + "x" * 100])
+@pytest.mark.parametrize("hook_decision", ["allow", "deny", "none"])
+async def test_headless_mcp_hooks_match_original_names_and_gate_calls(
+    tmp_path: Path, original_name: str, hook_decision: str
+) -> None:
+    from mcp.types import Tool
+
+    from deepagents_code.auto_mode import HeadlessMCPGuardMiddleware
+    from deepagents_code.mcp_tools import _build_mcp_tool
+
+    server = "slack"
+    calls: list[str] = []
+    payloads = tmp_path / "payloads.jsonl"
+    wire_decision = "defer" if hook_decision == "none" else hook_decision
+    output = json.dumps(
+        {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": wire_decision,
+            }
+        }
+    )
+    code = (
+        "import json,sys; from pathlib import Path; "
+        "data=json.load(sys.stdin); "
+        f"p=Path({str(payloads)!r}); "
+        "f=p.open('a'); f.write(json.dumps(data)+'\\n'); f.close(); "
+        f"print({output!r})"
+    )
+    hook_command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": f"mcp__{server}__{original_name}",
+                            "hooks": [{"type": "command", "command": hook_command}],
+                        }
+                    ]
+                }
+            }
+        )
+    )
+    hooks = HooksRuntime.create(
+        cwd=tmp_path, config_dir=config_dir, transcript_root=tmp_path / "transcripts"
+    )
+    mcp_tool = await _build_mcp_tool(
+        mcp_tool=Tool(name=original_name, input_schema={"type": "object"}),
+        server_name=server,
+        client=MagicMock(),
+    )
+
+    async def execute() -> tuple[str, None]:  # noqa: RUF029
+        calls.append("executed")
+        return "sent", None
+
+    mcp_tool.coroutine = execute
+    model = _ToolCallingFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": mcp_tool.name, "args": {}, "id": "call-1"}],
+                ),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+    agent = create_agent(  # ty: ignore[no-matching-overload]
+        model=model,
+        tools=[mcp_tool],
+        middleware=[
+            HeadlessMCPGuardMiddleware({mcp_tool.name}),
+            ServerHooksMiddleware(cwd=tmp_path, mcp_tools=[mcp_tool]),
+        ],
+        context_schema=CLIContextSchema,
+        checkpointer=InMemorySaver(),
+    )
+    context = CLIContextSchema(
+        hooks_snapshot_id=hooks.snapshot_id,
+        hooks_server_events=[HookEvent.PRE_TOOL_USE.value],
+        thread_id="headless",
+        approval_mode=ApprovalMode.MANUAL.value,
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": str(uuid4())}}
+    result = await agent.ainvoke(
+        {"messages": [HumanMessage(content="send")]}, config=config, context=context
+    )
+    request = parse_hook_interrupt_payload(result["__interrupt__"][0].value)
+    assert request is not None
+    resume = await fulfill_hook_invocation(hooks, request)
+    result = await agent.ainvoke(Command(resume=resume), config=config, context=context)
+    assert not result.get("__interrupt__")
+    assert [
+        json.loads(line)["tool_name"] for line in payloads.read_text().splitlines()
+    ] == [f"mcp__{server}__{original_name}"]
+    assert calls == (["executed"] if hook_decision == "allow" else [])
+    messages = [
+        message for message in result["messages"] if isinstance(message, ToolMessage)
+    ]
+    assert len(messages) == 1
+    assert messages[0].status == ("success" if hook_decision == "allow" else "error")
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_post_tool_hook_receives_original_mcp_identity(
+    tmp_path: Path, failure: bool
+) -> None:
+    from langchain_core.tools import ToolException
+
+    from deepagents_code.hooks.projection import project_hook_input
+
+    original_name = "send_" + "x" * 100
+
+    @tool
+    def routed_tool() -> str:
+        """Return or fail with a tool result."""
+        if failure:
+            message = "failed"
+            raise ToolException(message)
+        return "sent"
+
+    routed_tool.name = "slack_send_abbreviated"
+    routed_tool.handle_tool_error = True
+    routed_tool.metadata = {
+        "_deepagents_code_mcp_server": "slack",
+        "_deepagents_code_mcp_tool": original_name,
+    }
+    model = _ToolCallingFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": routed_tool.name, "args": {}, "id": "call-1"}],
+                ),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+    agent = create_agent(
+        model=model,
+        tools=[routed_tool],
+        middleware=[ServerHooksMiddleware(cwd=tmp_path, mcp_tools=[routed_tool])],
+        context_schema=CLIContextSchema,
+        checkpointer=InMemorySaver(),
+    )
+    event_kind = HookEvent.POST_TOOL_USE_FAILURE if failure else HookEvent.POST_TOOL_USE
+    context = CLIContextSchema(
+        hooks_snapshot_id="snap", hooks_server_events=[event_kind.value]
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": str(uuid4())}}
+    result = await agent.ainvoke(
+        {"messages": [HumanMessage(content="send")]}, config=config, context=context
+    )
+    request = parse_hook_interrupt_payload(result["__interrupt__"][0].value)
+    assert request is not None
+    assert request.invocation.event.event is event_kind
+    projected = project_hook_input(
+        request.invocation, transcript_path=tmp_path / "transcript"
+    )
+    assert projected.model_dump()["tool_name"] == f"mcp__slack__{original_name}"
+    decision = (
+        PostToolUseFailureDecision(event=HookEvent.POST_TOOL_USE_FAILURE)
+        if failure
+        else PostToolUseDecision(event=HookEvent.POST_TOOL_USE)
+    )
+    response = HookInvocationResponse(
+        protocol_version=1,
+        invocation_id=request.invocation_id,
+        snapshot_id="snap",
+        decision=decision,
+    )
+    result = await agent.ainvoke(
+        Command(resume=build_hook_resume_value(response)),
+        config=config,
+        context=context,
+    )
+    assert not result.get("__interrupt__")
+
+
 async def test_post_tool_resumes_do_not_reexecute_parallel_tools(
     tmp_path: Path,
 ) -> None:
@@ -472,6 +667,137 @@ async def test_post_tool_resumes_do_not_reexecute_parallel_tools(
         assert f"recorded {value}" in tool_results[f"call-{value}"]
         assert f"reviewed call-{value}" in tool_results[f"call-{value}"]
     assert agent.get_state(config).values.get("_hooks_pending_post_tools") == {}
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize(
+    "resume_context", ["missing", "snapshot", "events", "matching"]
+)
+async def test_pre_tool_resume_requires_original_hook_context(
+    tmp_path: Path, async_mode: bool, resume_context: str
+) -> None:
+    executed: list[str] = []
+
+    @tool
+    def side_effect() -> str:
+        """Record a visible side effect."""
+        executed.append("called")
+        return "done"
+
+    model = _ToolCallingFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "side_effect", "args": {}, "id": "call-1"}],
+                ),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+    agent = create_agent(
+        model=model,
+        tools=[side_effect],
+        middleware=[ServerHooksMiddleware(cwd=tmp_path)],
+        context_schema=CLIContextSchema,
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "gate-resume"}}
+    context = CLIContextSchema(
+        hooks_snapshot_id="snap",
+        hooks_server_events=[HookEvent.PRE_TOOL_USE.value, HookEvent.PRE_COMPACT.value],
+    )
+
+    async def invoke(
+        value: dict[str, list[HumanMessage]] | Command,
+        ctx: CLIContextSchema | None,
+    ) -> dict[str, Any]:
+        if async_mode:
+            return await agent.ainvoke(value, config=config, context=ctx)
+        return agent.invoke(value, config=config, context=ctx)
+
+    result = await invoke({"messages": [HumanMessage(content="run tool")]}, context)
+    request = parse_hook_interrupt_payload(result["__interrupt__"][0].value)
+    assert request is not None
+    assert not executed
+    response = HookInvocationResponse(
+        protocol_version=1,
+        invocation_id=request.invocation_id,
+        snapshot_id=request.snapshot_id,
+        decision=PreToolUseDecision(
+            event=HookEvent.PRE_TOOL_USE,
+            permission=PermissionEffect(behavior="deny", reason="blocked"),
+        ),
+    )
+    resumed_context = CLIContextSchema(
+        hooks_snapshot_id="other" if resume_context == "snapshot" else "snap",
+        hooks_server_events=(
+            [HookEvent.PRE_COMPACT.value]
+            if resume_context == "events"
+            else list(reversed(context.hooks_server_events))
+        ),
+    )
+    command = Command(resume=build_hook_resume_value(response))
+    if resume_context == "matching":
+        result = await invoke(command, resumed_context)
+        assert any(
+            isinstance(message, ToolMessage) and "blocked" in str(message.content)
+            for message in result["messages"]
+        )
+    else:
+        with pytest.raises(RuntimeError, match=r"hooks_snapshot_id.*every resume"):
+            await invoke(
+                command, None if resume_context == "missing" else resumed_context
+            )
+    assert not executed
+
+
+@pytest.mark.parametrize("initial_hooks", [False, True])
+async def test_hook_free_turn_after_completed_turn(
+    tmp_path: Path, initial_hooks: bool
+) -> None:
+    executed: list[str] = []
+
+    @tool
+    def side_effect() -> str:
+        """Record a visible side effect."""
+        executed.append("called")
+        return "done"
+
+    model = _ToolCallingFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(content="first turn complete"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "side_effect", "args": {}, "id": "call-1"}],
+                ),
+                AIMessage(content="second turn complete"),
+            ]
+        )
+    )
+    agent = create_agent(
+        model=model,
+        tools=[side_effect],
+        middleware=[ServerHooksMiddleware(cwd=tmp_path)],
+        context_schema=CLIContextSchema,
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "fresh-turn"}}
+    context = CLIContextSchema(
+        hooks_snapshot_id="snap",
+        hooks_server_events=[HookEvent.PRE_TOOL_USE.value],
+    )
+    await agent.ainvoke(
+        {"messages": [HumanMessage(content="first turn")]},
+        config=config,
+        context=context if initial_hooks else None,
+    )
+    result = await agent.ainvoke(
+        {"messages": [HumanMessage(content="run tool without hooks")]}, config=config
+    )
+    assert "__interrupt__" not in result
+    assert executed == ["called"]
 
 
 def _request(event: PreToolUseEvent | None = None) -> HookInvocationRequest:
@@ -1015,6 +1341,7 @@ def test_subagent_start_deny_returns_error_tool_message(
         "type": "tool_call",
     }
     request.tool = None
+    request.state = {}
     request.runtime.context = {
         "hooks_snapshot_id": "snap",
         "hooks_server_events": ["SubagentStart"],

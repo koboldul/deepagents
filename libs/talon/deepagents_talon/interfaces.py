@@ -14,6 +14,9 @@ if TYPE_CHECKING:
 
     from deepagents_talon.authorization import AuthorizationHandler
     from deepagents_talon.background import BackgroundSubagents
+    from deepagents_talon.breakout import BreakoutHandler
+    from deepagents_talon.config import TalonConfig
+    from deepagents_talon.questions import QuestionHandler
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +106,9 @@ class SendResult:
 
 ProgressMessageHandler = Callable[[str], Awaitable[SendResult]]
 
+FileSendHandler = Callable[[bytes, str, str | None], Awaitable[SendResult]]
+"""Sends file bytes, a display file name, and an optional caption to the turn's chat."""
+
 
 ToolApprovalDecision = Literal["approve", "reject"]
 
@@ -136,11 +142,16 @@ class AgentRequest:
         approval_handler: Optional callback used by runtimes that surface
             tool approval interrupts over the originating channel.
         message_handler: Optional callback for progress updates to the originating chat.
+        breakout_handler: Optional host callback for independent channel tasks.
+        question_handler: Optional callback that asks the turn's sender clarifying
+            questions over the originating chat and waits for the answers.
+        file_handler: Optional callback that sends a file to the originating chat.
         authorization_handler: Optional callback used for authorization events
             that must be handled outside model context.
         model: `provider:model` spec the conversation selected with `/model`, or
             `None` for the runtime's default. Set only by the host, never from
             channel metadata.
+        effort: Reasoning control captured by the host for this turn's model.
     """
 
     conversation_id: str
@@ -165,7 +176,17 @@ class AgentRequest:
         repr=False,
         compare=False,
     )
+    breakout_handler: BreakoutHandler | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+    question_handler: QuestionHandler | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+    file_handler: FileSendHandler | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
     model: str | None = field(default=None, kw_only=True)
+    effort: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +311,16 @@ class CronScheduler(Protocol):
         """Stop the scheduler ticker and release resources."""
 
 
+@runtime_checkable
+class InboundMediaRuntime(Protocol):
+    """Optional runtime preparation of attachments for its execution environment."""
+
+    async def prepare_inbound_media(
+        self, message: ChannelMessage, *, config: TalonConfig
+    ) -> ChannelMessage:
+        """Make downloaded documents accessible before building model content."""
+
+
 class AgentRuntime(Protocol):
     """Agent runtime invoked by the Talon host."""
 
@@ -317,11 +348,12 @@ class AgentRuntime(Protocol):
 class ContextDoctorRuntime(Protocol):
     """Optional runtime capability for read-only context diagnostics."""
 
-    async def context_doctor(self, conversation_id: str) -> str:
+    async def context_doctor(self, conversation_id: str, *, model: str | None = None) -> str:
         """Audit the current conversation without invoking the model.
 
         Args:
             conversation_id: Host-resolved agent thread to inspect.
+            model: Selected model spec, if the host has an override.
 
         Returns:
             Context token estimates, without prompt or conversation contents.
@@ -349,18 +381,6 @@ class ModelSelectableRuntime(Protocol):
             Whether `spec` is a selectable model. A model that is selectable but
             cannot be built raises instead.
         """
-
-
-@runtime_checkable
-class SmartModelRuntime(Protocol):
-    """Optional runtime capability for the assistant-wide one-off help model."""
-
-    @property
-    def smart_model(self) -> str | None:
-        """Current helper model, or None when consultations are disabled."""
-
-    async def select_smart_model(self, spec: str | None) -> bool:
-        """Validate and activate a helper model for subsequent turns."""
 
 
 @runtime_checkable

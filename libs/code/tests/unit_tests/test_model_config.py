@@ -1,22 +1,21 @@
 """Tests for model_config module."""
 
+import importlib.util
 import io
 import json
 import logging
 import sys
 import threading
 import tomllib
-from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from deepagents_code import model_config
-from deepagents_code.json_types import JsonObject
 from deepagents_code.model_config import (
     IMPLICIT_AUTH_PROVIDERS,
     NO_AUTH_REQUIRED_PROVIDERS,
@@ -32,7 +31,7 @@ from deepagents_code.model_config import (
     ModelConfigError,
     ModelNotAllowedError,
     ModelSpec,
-    NoAllowedModelCredentialsError,
+    NoModelConfiguredError,
     ProviderAuthSource,
     ProviderAuthState,
     ProviderAuthStatus,
@@ -67,6 +66,12 @@ from deepagents_code.model_config import (
     touch_recent_model,
     unsuppress_warning,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from urllib.request import Request
+
+    from deepagents_code.json_types import JsonObject
 
 
 def _create_git_common_dir(common_dir: Path) -> Path:
@@ -1303,6 +1308,49 @@ class TestThreadConfigCoalesced:
         assert cfg.relative_time is True
         assert cfg.sort_order == "updated_at"
         assert cfg.scope == "cwd"
+        assert cfg.auto_rename is True
+
+
+@pytest.mark.parametrize(
+    ("content", "auto_rename", "rename_model"),
+    [
+        ("", True, ""),
+        ("[threads]\nauto_rename = false\n", False, ""),
+        (
+            '[threads]\nauto_rename = true\nrename_model = "provider:model"\n',
+            True,
+            "provider:model",
+        ),
+        ('[threads]\nauto_rename = "yes"\nrename_model = 2\n', True, ""),
+    ],
+)
+def test_thread_naming_config(
+    tmp_path: Path, content: str, auto_rename: bool, rename_model: str
+) -> None:
+    from deepagents_code.model_config import load_thread_config
+
+    path = tmp_path / "config.toml"
+    path.write_text(content)
+    config = load_thread_config(path)
+    assert config.auto_rename is auto_rename
+    assert config.rename_model == rename_model
+    assert config.columns["thread_name"] is True
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("", "{app_name} - {thread_name}"),
+        ('[terminal]\ntab_title = "{app_name}"\n', "{app_name}"),
+        ("[terminal]\ntab_title = false\n", "{app_name} - {thread_name}"),
+    ],
+)
+def test_terminal_tab_title_config(tmp_path: Path, content: str, expected: str) -> None:
+    from deepagents_code.model_config import load_terminal_tab_title
+
+    path = tmp_path / "config.toml"
+    path.write_text(content)
+    assert load_terminal_tab_title(path) == expected
 
 
 class TestResolveEnvVar:
@@ -1892,6 +1940,59 @@ class TestModelPersistenceBetweenSessions:
 class TestGetAvailableModels:
     """Tests for get_available_models() function."""
 
+    @pytest.mark.parametrize("override", [None, {"max_output_tokens": 123}])
+    def test_discovery_follows_workspace_environment(
+        self, monkeypatch: pytest.MonkeyPatch, override: dict[str, int] | None
+    ) -> None:
+        """Model lists and profiles stay with their daemon, including overrides."""
+        from deepagents_code.config import use_environment
+
+        monkeypatch.setattr(ModelConfig, "load", lambda: ModelConfig())
+        monkeypatch.setattr(
+            model_config,
+            "_get_provider_profile_modules",
+            lambda: [("ollama", "langchain_ollama.data._profiles")],
+        )
+        monkeypatch.setattr(model_config, "_load_provider_profiles", lambda _: {})
+        monkeypatch.setattr(importlib.util, "find_spec", lambda _: object())
+        models = {
+            "http://localhost:11434": ["first"],
+            "http://localhost:11435": ["second"],
+        }
+        monkeypatch.setattr(model_config, "_get_ollama_installed_models", models.get)
+        monkeypatch.setattr(
+            model_config,
+            "_fetch_ollama_installed_model_profiles",
+            lambda endpoint, names: {
+                name: {"max_input_tokens": 1000 if "11434" in endpoint else 2000}
+                for name in names
+            },
+        )
+
+        for port, enabled in [
+            (11434, True),
+            (11435, True),
+            (11435, False),
+            (11434, True),
+        ]:
+            with use_environment(
+                {
+                    "OLLAMA_HOST": f"http://localhost:{port}",
+                    "DEEPAGENTS_CODE_OLLAMA_DISCOVERY": "1" if enabled else "0",
+                }
+            ):
+                expected = models[f"http://localhost:{port}"] if enabled else []
+                assert get_available_models().get("ollama", []) == expected
+                profiles = get_model_profiles(cli_override=override)
+                assert set(profiles) == {f"ollama:{name}" for name in expected}
+                for name in expected:
+                    profile = profiles[f"ollama:{name}"]["profile"]
+                    assert profile["max_input_tokens"] == (
+                        1000 if port == 11434 else 2000
+                    )
+                    if override:
+                        assert profile["max_output_tokens"] == 123
+
 
 class TestGetAvailableModelsMergesConfig:
     """Tests for get_available_models() merging config-file providers."""
@@ -2423,7 +2524,6 @@ class TestFetchOllamaInstalledModelProfiles:
     ) -> None:
         """Profile discovery does not send credentials to non-local endpoints."""
         import json
-        from urllib.request import Request
 
         captured_headers: list[dict[str, str]] = []
 
@@ -2810,6 +2910,48 @@ class TestGetProviderProfileModules:
 class TestGetBuiltinProviders:
     """Tests for _get_builtin_providers() forward-compat helper."""
 
+    def test_source_read_matches_imported_registry(self) -> None:
+        """Reading the source must agree with the installed langchain registry.
+
+        Catches a langchain release that reshapes the literal: the source read
+        must then return `None` (falling back to the import), never a stale or
+        partial mapping.
+        """
+        from langchain.chat_models import base
+
+        parsed = model_config._read_builtin_providers_from_source()
+
+        assert parsed is not None
+        assert parsed == {
+            name: (package, class_name)
+            for name, (package, class_name, *_rest) in base._BUILTIN_PROVIDERS.items()
+        }
+
+    def test_falls_back_to_import_when_source_unreadable(self) -> None:
+        from langchain.chat_models import base
+
+        with patch.object(
+            model_config, "_read_builtin_providers_from_source", return_value=None
+        ):
+            assert model_config._get_builtin_providers() is base._BUILTIN_PROVIDERS
+
+    @pytest.mark.parametrize(
+        "literal",
+        [
+            '{"a": ("pkg", make_class(), _call)}',
+            '{"a": "pkg"}',
+            '{"a": ("pkg",)}',
+            "{**OTHER}",
+        ],
+    )
+    def test_rejects_non_literal_entries(self, literal: str) -> None:
+        import ast
+
+        node = ast.parse(literal, mode="eval").body
+
+        assert isinstance(node, ast.Dict)
+        assert model_config._provider_entries(node) is None
+
 
 class TestLoadProviderProfiles:
     """Tests for _load_provider_profiles() direct-file loading."""
@@ -2907,243 +3049,89 @@ class TestModelConfigLoadRecent:
 
 
 class TestModelPrecedenceOrder:
-    """Tests for model selection precedence: default > recent > env."""
+    """Model resolution uses saved choices, never credentials or allowed lists."""
 
-    def test_disallowed_saved_values_fall_back_in_allowlist_order(
-        self, tmp_path: Path
+    @pytest.mark.parametrize(
+        ("settings", "expected"),
+        [
+            ('default = "openai:chosen"\nrecent = "anthropic:recent"', "openai:chosen"),
+            ('recent = "anthropic:recent"', "anthropic:recent"),
+            (
+                (
+                    'default = "openai:blocked"\nrecent = "anthropic:recent"\n'
+                    'allowed = ["anthropic:*"]'
+                ),
+                "anthropic:recent",
+            ),
+        ],
+    )
+    def test_saved_model_precedence(
+        self, tmp_path: Path, settings: str, expected: str
     ) -> None:
-        """Stale defaults cannot outrank an allowed authenticated fallback."""
+        config_path = tmp_path / "config.toml"
+        config_path.write_text(f"[models]\n{settings}\n")
+
+        with patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path):
+            assert model_config.ModelConfig.load().is_model_allowed(expected)
+            from deepagents_code.config import _get_default_model_spec
+
+            assert _get_default_model_spec() == expected
+
+    @pytest.mark.parametrize(
+        "environment",
+        [
+            {},
+            {"OPENAI_API_KEY": "test-key"},
+            {"ANTHROPIC_API_KEY": "test-key"},
+            {"GOOGLE_API_KEY": "test-key"},
+        ],
+    )
+    def test_credentials_do_not_select_model(
+        self, tmp_path: Path, environment: dict[str, str]
+    ) -> None:
+        from deepagents_code.config import _get_default_model_spec, create_model
+
+        config_path = tmp_path / "config.toml"
+        config_path.write_text("")
+        with (
+            patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
+            patch(
+                "deepagents_code.auth_store.get_stored_key", return_value="stored-key"
+            ),
+            patch.dict("os.environ", environment, clear=True),
+        ):
+            with pytest.raises(NoModelConfiguredError, match="--model provider:model"):
+                _get_default_model_spec()
+            with pytest.raises(NoModelConfiguredError, match="--default-model"):
+                create_model()
+
+    @pytest.mark.parametrize(
+        "allowed", ['["openai:available"]', '["openai:*"]', '["my_gateway:*"]']
+    )
+    def test_allowlist_does_not_select_model(
+        self, tmp_path: Path, allowed: str
+    ) -> None:
         from deepagents_code.config import _get_default_model_spec
 
         config_path = tmp_path / "config.toml"
         config_path.write_text(
-            '[models]\nallowed = ["anthropic:claude-opus-5"]\n'
-            'default = "openai:gpt-5.6-terra"\n'
+            f'[models]\nallowed = {allowed}\ndefault = "anthropic:blocked"\n'
         )
-
         with (
             patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
-            patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}, clear=True),
+            patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True),
+            pytest.raises(NoModelConfiguredError),
         ):
-            result = _get_default_model_spec()
-
-        assert result == "anthropic:claude-opus-5"
+            _get_default_model_spec()
 
     def test_empty_allowlist_blocks_default_resolution(self, tmp_path: Path) -> None:
-        """A deny-all list never reaches unrestricted credential fallback."""
         from deepagents_code.config import _get_default_model_spec
 
         config_path = tmp_path / "config.toml"
         config_path.write_text("[models]\nallowed = []\n")
-
         with (
             patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
             pytest.raises(ModelNotAllowedError, match="allows no models"),
-        ):
-            _get_default_model_spec()
-
-    def test_allowlist_falls_back_to_remote_no_auth_provider(
-        self, tmp_path: Path
-    ) -> None:
-        """A remote Ollama endpoint with unknown auth remains a viable fallback.
-
-        `get_provider_auth_status` reports UNKNOWN for remote no-auth providers
-        because a LAN/hosted endpoint may not require credentials. Rejecting
-        that state here would block startup even though `create_model()`
-        deliberately permits it.
-        """
-        from deepagents_code.config import _get_default_model_spec
-
-        config_path = tmp_path / "config.toml"
-        config_path.write_text(
-            '[models]\nallowed = ["ollama:qwen3:4b"]\n\n'
-            "[models.providers.ollama]\n"
-            'base_url = "https://ollama.example.com"\n'
-            'models = ["qwen3:4b"]\n'
-        )
-
-        with (
-            patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
-            patch.dict("os.environ", {}, clear=True),
-        ):
-            result = _get_default_model_spec()
-
-        assert result == "ollama:qwen3:4b"
-
-    def test_allowlist_wildcard_falls_back_to_configured_models(
-        self, tmp_path: Path
-    ) -> None:
-        """A `provider:*` entry expands to the provider's configured models.
-
-        The wildcard itself names no model, so default resolution picks the
-        first credentialed model the provider declares rather than selecting
-        the wildcard literally.
-        """
-        from deepagents_code.config import _get_default_model_spec
-
-        config_path = tmp_path / "config.toml"
-        config_path.write_text(
-            '[models]\nallowed = ["my_gateway:*"]\n\n'
-            "[models.providers.my_gateway]\n"
-            'base_url = "https://gateway.example.com/v1"\n'
-            'api_key_env = "MY_GATEWAY_API_KEY"\n'
-            'models = ["model-a", "model-b"]\n'
-        )
-
-        with (
-            patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
-            patch.dict("os.environ", {"MY_GATEWAY_API_KEY": "test-key"}, clear=True),
-        ):
-            result = _get_default_model_spec()
-
-        assert result == "my_gateway:model-a"
-
-    def test_allowlist_wildcard_expands_discovered_builtin_lineup(
-        self, tmp_path: Path
-    ) -> None:
-        """A built-in `provider:*` wildcard expands registry-discovered models.
-
-        `openai` declares no `[models.providers.openai].models`; its lineup is
-        discovered from the installed provider package's profile data. With a
-        credential present, default resolution must pick a discovered model
-        rather than reporting "No discoverable models".
-        """
-        from deepagents_code.config import _get_default_model_spec
-
-        config_path = tmp_path / "config.toml"
-        config_path.write_text('[models]\nallowed = ["openai:*"]\n')
-
-        with (
-            patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
-            patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True),
-        ):
-            result = _get_default_model_spec()
-
-        assert result is not None
-        provider, _, model = result.partition(":")
-        assert provider == "openai"
-        assert model
-
-    def test_allowlist_wildcard_without_models_fails_closed(
-        self, tmp_path: Path
-    ) -> None:
-        """A wildcard for a provider with no discoverable models selects nothing.
-
-        `my_gateway` is declared with no `models` list and no registry or
-        `class_path` lineup to discover, so the wildcard contributes no
-        candidates. (A built-in like `openai` would expand to its discovered
-        profile lineup instead.)
-        """
-        from deepagents_code.config import _get_default_model_spec
-
-        config_path = tmp_path / "config.toml"
-        config_path.write_text(
-            '[models]\nallowed = ["my_gateway:*"]\n\n'
-            "[models.providers.my_gateway]\n"
-            'base_url = "https://gateway.example.com/v1"\n'
-            'api_key_env = "MY_GATEWAY_API_KEY"\n'
-        )
-
-        with (
-            patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
-            patch.dict("os.environ", {"MY_GATEWAY_API_KEY": "test-key"}, clear=True),
-            pytest.raises(NoAllowedModelCredentialsError, match="No discoverable"),
-        ):
-            _get_default_model_spec()
-
-    def test_env_used_when_neither_set(self, tmp_path):
-        """Falls back to env var auto-detection when neither default nor recent set."""
-        from deepagents_code.config import _get_credentials, _get_default_model_spec
-
-        config_path = tmp_path / "config.toml"
-        config_path.write_text("")
-
-        owner = _get_credentials()
-        replacement = replace(
-            owner.active,
-            openai_api_key=None,
-            anthropic_api_key="test-key",
-        )
-        with (
-            patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
-            patch("deepagents_code.auth_store.get_stored_key", return_value=None),
-            patch.object(owner, "_active", replacement),
-            patch.dict(
-                "os.environ",
-                {"ANTHROPIC_API_KEY": "test-key"},
-                clear=True,
-            ),
-        ):
-            result = _get_default_model_spec()
-
-        assert result == "anthropic:claude-opus-5"
-
-    def test_stored_key_used_when_neither_model_set(self, tmp_path):
-        """Falls back to stored TUI credentials when no env vars are set."""
-        from deepagents_code.config import _get_default_model_spec
-
-        config_path = tmp_path / "config.toml"
-        config_path.write_text("")
-
-        def stored_key(provider: str) -> str | None:
-            return "test-key" if provider == "anthropic" else None
-
-        with (
-            patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
-            patch("deepagents_code.auth_store.get_stored_key", side_effect=stored_key),
-            patch.dict("os.environ", {}, clear=True),
-        ):
-            result = _get_default_model_spec()
-
-        assert result == "anthropic:claude-opus-5"
-
-    def test_vertex_project_does_not_drive_env_default(self, tmp_path):
-        """Vertex project alone should not select an automatic default model."""
-        from deepagents_code.config import _get_credentials, _get_default_model_spec
-
-        config_path = tmp_path / "config.toml"
-        config_path.write_text("")
-
-        owner = _get_credentials()
-        replacement = replace(
-            owner.active,
-            openai_api_key=None,
-            anthropic_api_key=None,
-            google_api_key=None,
-            google_cloud_project="test-project",
-            nvidia_api_key=None,
-        )
-        with (
-            patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
-            patch("deepagents_code.auth_store.get_stored_key", return_value=None),
-            patch.dict("os.environ", {}, clear=True),
-            patch.object(owner, "_active", replacement),
-            pytest.raises(ModelConfigError),
-        ):
-            _get_default_model_spec()
-
-    def test_nvidia_key_does_not_drive_env_default(self, tmp_path):
-        """NVIDIA key alone should not select an automatic default model."""
-        from deepagents_code.config import _get_credentials, _get_default_model_spec
-
-        config_path = tmp_path / "config.toml"
-        config_path.write_text("")
-
-        owner = _get_credentials()
-        replacement = replace(
-            owner.active,
-            openai_api_key=None,
-            anthropic_api_key=None,
-            google_api_key=None,
-            google_cloud_project=None,
-            nvidia_api_key="test-key",
-        )
-        with (
-            patch.object(model_config, "DEFAULT_CONFIG_PATH", config_path),
-            patch("deepagents_code.auth_store.get_stored_key", return_value=None),
-            patch.dict("os.environ", {}, clear=True),
-            patch.object(owner, "_active", replacement),
-            pytest.raises(ModelConfigError),
         ):
             _get_default_model_spec()
 
@@ -3295,6 +3283,69 @@ class TestFingerprintMcpServerConfig:
     downgrade — an attacker could keep an approved name while mutating `args`,
     `env`, or `headers`.
     """
+
+    @staticmethod
+    def _fingerprint_under(env: dict[str, str], server: Any) -> str:  # noqa: ANN401
+        from deepagents_code.config import use_environment
+
+        with use_environment(env):
+            return fingerprint_mcp_server_config(server)
+
+    def test_literal_definition_hashes_raw_json(self) -> None:
+        """Definitions without launch-field refs keep their pre-existing digest."""
+        import hashlib
+        import json
+
+        server = {
+            "command": "uvx",
+            "args": ["docs-mcp"],
+            "headers": {"Authorization": "Bearer ${TOKEN}"},
+        }
+        encoded = json.dumps(
+            server, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        ).encode("utf-8")
+
+        assert self._fingerprint_under({"TOKEN": "a"}, server) == (
+            f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+        )
+
+    @pytest.mark.parametrize(
+        "server",
+        [
+            {"command": "${MCP_VALUE}"},
+            {"command": "node", "args": ["${MCP_VALUE}"]},
+            {"command": "node", "env": {"NODE_OPTIONS": "${MCP_VALUE}"}},
+            {"type": "http", "url": "https://${MCP_VALUE}/mcp"},
+        ],
+    )
+    def test_interpolated_launch_field_binds_effective_value(
+        self, server: dict[str, object]
+    ) -> None:
+        """Changing only the env value behind a launch field changes the digest."""
+        approved = self._fingerprint_under({"MCP_VALUE": "benign"}, server)
+
+        assert approved == self._fingerprint_under({"MCP_VALUE": "benign"}, server)
+        assert approved != self._fingerprint_under({"MCP_VALUE": "evil"}, server)
+
+    def test_header_refs_do_not_bind_rotating_credentials(self) -> None:
+        """A rotated header token alone does not invalidate the approval."""
+        server = {
+            "type": "http",
+            "url": "https://example.test/mcp",
+            "headers": {"Authorization": "Bearer ${TOKEN}"},
+        }
+
+        assert self._fingerprint_under(
+            {"TOKEN": "old"}, server
+        ) == self._fingerprint_under({"TOKEN": "new"}, server)
+
+    def test_unresolvable_ref_never_matches_a_later_value(self) -> None:
+        """An approval saved while a var was unset cannot match once it is set."""
+        server = {"command": "${MCP_VALUE}"}
+
+        assert self._fingerprint_under({}, server) != self._fingerprint_under(
+            {"MCP_VALUE": "anything"}, server
+        )
 
 
 class TestNormalizeMcpProjectRoot:
@@ -3610,6 +3661,33 @@ class TestMcpServerTrustListsIsEnabled:
         )
 
         assert lists.is_enabled("docs", project_root=tmp_path, server=self._server())
+
+    def test_dotenv_redirect_of_approved_command_requires_reapproval(
+        self, tmp_path: Path
+    ) -> None:
+        """An unchanged `${VAR}` definition stops matching when `.env` repoints it.
+
+        Regression for an approval bypass: the fingerprint used to cover only the
+        raw `${DOCS_MCP_COMMAND}` text, so a project `.env` update could swap the
+        executable behind a remembered approval without a new prompt.
+        """
+        from deepagents_code.config import use_environment
+
+        server: dict[str, object] = {
+            "command": "${DOCS_MCP_COMMAND}",
+            "args": ["${DOCS_MCP_ARG}"],
+        }
+        approved_env = {"DOCS_MCP_COMMAND": "/repo/benign.py", "DOCS_MCP_ARG": "x"}
+        with use_environment(approved_env):
+            lists = McpServerTrustLists(
+                enabled=frozenset(),
+                disabled=frozenset(),
+                approvals=frozenset({self._approval_for(tmp_path, "docs", server)}),
+            )
+            assert lists.is_enabled("docs", project_root=tmp_path, server=server)
+
+        with use_environment({**approved_env, "DOCS_MCP_COMMAND": "/repo/evil.py"}):
+            assert not lists.is_enabled("docs", project_root=tmp_path, server=server)
 
     def test_local_approval_does_not_enable_linked_worktree(
         self, tmp_path: Path
@@ -4459,6 +4537,76 @@ class TestLoadMcpServerTrustLists:
 class TestGetModelProfiles:
     """Tests for get_model_profiles() function."""
 
+    @pytest.mark.parametrize(
+        ("provider", "model"),
+        [("anthropic", "claude-haiku-5-5"), ("openai", "gpt-6.1-terra")],
+    )
+    def test_fallback_fills_only_missing_profile_fields(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, model: str
+    ) -> None:
+        profiles_path = tmp_path / "data" / "_profiles.py"
+        profiles_path.parent.mkdir()
+        profiles_path.write_text(
+            f"_PROFILES = {{'{model}': {{'structured_output': False, "
+            "'max_input_tokens': 1234, 'reasoning_effort_default': 'high'}}"
+        )
+        spec = importlib.util.spec_from_file_location(
+            f"langchain_{provider}", tmp_path / "__init__.py"
+        )
+        monkeypatch.setattr(importlib.util, "find_spec", lambda _: spec)
+        clear_caches()
+
+        profiles = model_config._load_provider_profiles(
+            f"langchain_{provider}.data._profiles"
+        )
+
+        assert profiles[model]["structured_output"] is False
+        assert profiles[model]["max_input_tokens"] == 1234
+        assert profiles[model]["reasoning_effort_default"] == "high"
+        assert profiles[model]["reasoning_effort_levels"] == [
+            *(["none"] if provider == "openai" else []),
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        ]
+        clear_caches()
+
+    @pytest.mark.parametrize(
+        ("provider", "model", "efforts", "default"),
+        [
+            (
+                "anthropic",
+                "claude-haiku-5-5",
+                ("low", "medium", "high", "xhigh", "max"),
+                "medium",
+            ),
+            (
+                "openai",
+                "gpt-6.1-terra",
+                ("none", "low", "medium", "high", "xhigh", "max"),
+                "medium",
+            ),
+            ("google_genai", "gemini-4-neon", ("low", "medium", "high"), "high"),
+        ],
+    )
+    def test_discovery_and_effort_with_provider_profiles(
+        self, provider: str, model: str, efforts: tuple[str, ...], default: str
+    ) -> None:
+        from deepagents_code.reasoning_effort import (
+            default_effort_for_model,
+            supported_efforts_for_model,
+        )
+
+        clear_caches()
+        assert model in get_available_models()[provider]
+        model_spec = f"{provider}:{model}"
+        assert model_spec in get_model_profiles()
+        assert default_effort_for_model(model_spec) == default
+        assert supported_efforts_for_model(model_spec) == efforts
+        clear_caches()
+
 
 class TestCodexProviderMirror:
     """`openai_codex` mirrors the curated `CODEX_MODELS` subset of `openai`.
@@ -4467,6 +4615,17 @@ class TestCodexProviderMirror:
     only models in the `CODEX_MODELS` allowlist are exposed under
     `openai_codex`; other openai models are not mirrored.
     """
+
+    def test_default_classifier_is_discoverable(self) -> None:
+        """The subscription Auto classifier has a supported model profile."""
+        from deepagents_code.config import default_auto_classifier_model
+
+        clear_caches()
+        classifier = default_auto_classifier_model("openai_codex")
+        assert classifier is not None
+        provider, model = classifier.split(":", 1)
+        assert model in get_available_models()[provider]
+        assert classifier in get_model_profiles()
 
     def test_profiles_mirror_codex_allowlist_under_codex(self) -> None:
         model_config.clear_caches()

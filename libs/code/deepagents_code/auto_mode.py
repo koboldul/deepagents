@@ -77,7 +77,10 @@ from deepagents_code.approval_mode import (
     coerce_approval_mode,
 )
 from deepagents_code.config_manifest import AUTO_CLASSIFIER_TIMEOUT_SECONDS_DEFAULT
-from deepagents_code.goal_state_notice import project_goal_state
+from deepagents_code.goal_state_notice import (
+    is_pinned_skill_message,
+    project_goal_state,
+)
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel, LanguageModelInput
@@ -349,6 +352,7 @@ _GIT_FLAG_OPTIONS = {
             "--deleted",
             "--directory",
             "--error-unmatch",
+            "--exclude-standard",
             "--full-name",
             "--ignored",
             "--killed",
@@ -823,7 +827,7 @@ def _temp_artifact_root_path() -> Path | None:
     """Return the canonical dedicated root for managed scratch artifacts."""
     try:
         temp_root = Path(tempfile.gettempdir()).resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
+    except OSError, RuntimeError, ValueError:
         return None
     return _local_absolute_path(
         temp_root / _TEMP_ARTIFACT_ROOT_NAME,
@@ -1127,7 +1131,7 @@ def _known_credential_values(
                     and len(value) >= _MIN_SECRET_LENGTH
                 ):
                     values.add(value)
-    except (OSError, RuntimeError, TypeError, ValueError):
+    except OSError, RuntimeError, TypeError, ValueError:
         logger.debug("Could not load stored credential values for Auto redaction")
     return tuple(sorted(values, key=len, reverse=True))
 
@@ -1484,6 +1488,7 @@ def _latest_turn_id(messages: Sequence[object]) -> str | None:
             message
             for message in reversed(messages)
             if isinstance(message, HumanMessage)
+            and not is_pinned_skill_message(message)
         ),
         None,
     )
@@ -2569,7 +2574,7 @@ def _local_absolute_path(raw: str | Path, *, base: Path) -> Path | None:
         if not candidate.is_absolute():
             candidate = base / candidate
         return Path(os.path.normpath(os.fspath(candidate)))
-    except (OSError, RuntimeError, ValueError):
+    except OSError, RuntimeError, ValueError:
         return None
 
 
@@ -2590,7 +2595,7 @@ def _walk_local_absolute_path(
     current = Path(path.anchor)
     try:
         metadata = current.lstat()
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     if _is_link_or_reparse(metadata) or not stat.S_ISDIR(metadata.st_mode):
         return None
@@ -2605,7 +2610,7 @@ def _walk_local_absolute_path(
             if final and allow_missing_leaf:
                 return _NoFollowPath(path=current, metadata=None)
             return None
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return None
         if _is_link_or_reparse(metadata):
             return None
@@ -2681,7 +2686,7 @@ def _walk_contained_path(
             if final and allow_missing_leaf:
                 return _NoFollowPath(path=current, metadata=None)
             return None
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return None
         if _is_link_or_reparse(metadata):
             return None
@@ -2916,7 +2921,7 @@ def _path_has_ambiguous_syntax(raw: str) -> bool:
 def _looks_like_windows_specific_path(raw: str) -> bool:
     normalized = raw.replace("/", "\\").casefold()
     return bool(
-        _WINDOWS_DRIVE_RE.match(raw)
+        _WINDOWS_DRIVE_RE.match(raw.lstrip("/"))
         or raw.startswith("\\")
         or normalized.startswith(
             (
@@ -3181,7 +3186,7 @@ def _read_text_file_no_follow(path: Path, *, byte_limit: int) -> str | None:
         ):
             return None
         return data.decode("utf-8-sig")
-    except (OSError, UnicodeError, ValueError):
+    except OSError, UnicodeError, ValueError:
         return None
     finally:
         if descriptor is not None:
@@ -3628,10 +3633,36 @@ _DEPENDENCY_FILES = frozenset(
 )
 
 
+def _file_tool_path(root: Path, raw: object) -> Path | None:
+    """Return the path a filesystem tool writes for a model-authored `file_path`.
+
+    POSIX tools root a relative path at `/`, not at the worktree. Native Windows
+    paths retain the backend's worktree-relative virtual-path mapping.
+    """
+    from deepagents.backends.utils import validate_path
+
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        normalized = (
+            _normalize_local_file_tool_path(raw)
+            if os.name == "nt"
+            else validate_path(raw)
+        )
+        return (
+            _local_absolute_path(normalized, base=root)
+            if normalized is not None
+            else None
+        )
+    except OSError, RuntimeError, ValueError:
+        return None
+
+
 def _routine_write_allowed(root: Path, call: ToolCall) -> bool:
-    raw_path = call.get("args", {}).get("file_path")
-    path = _resolve_path(root, raw_path)
+    path = _file_tool_path(root, call.get("args", {}).get("file_path"))
     if path is None or _is_sensitive_write_path(root, path):
+        return False
+    if _walk_local_absolute_path(path, allow_missing_leaf=True) is None:
         return False
     if path.name.lower() in _DEPENDENCY_FILES:
         return False
@@ -3687,7 +3718,7 @@ def _git_literal_path_allowed(root: Path, raw: str) -> bool:
         raw = raw.removeprefix(":(literal)")
     elif raw.startswith(":("):
         return False
-    if not raw or raw.startswith("-") or _path_has_shell_expansion(raw):
+    if not raw or _path_has_shell_expansion(raw):
         return False
     path = _resolve_command_path(root, raw)
     return path is not None and _is_within(root, path)
@@ -4370,12 +4401,16 @@ class AutoModeHITLMiddleware(HumanInTheLoopMiddleware[AutoModeState, Any, Any]):
         raw_path = request.tool_call.get("args", {}).get("file_path")
         if not isinstance(raw_path, str):
             return None
-        normalized_raw_path = _normalize_local_file_tool_path(raw_path)
-        candidate = (
-            _local_absolute_path(normalized_raw_path, base=self._worktree_root)
-            if normalized_raw_path is not None
-            else None
-        )
+        if raw_path.startswith("~") or "\x00" in raw_path:
+            reason = _unresolvable_write_path_reason(self._worktree_root, raw_path)
+            if reason is not None:
+                return ToolMessage(
+                    content=reason,
+                    name=tool_name,
+                    tool_call_id=_tool_call_id(request.tool_call),
+                    status="error",
+                )
+        candidate = _file_tool_path(self._worktree_root, raw_path)
         if candidate is None:
             return ToolMessage(
                 content=(
@@ -4618,8 +4653,7 @@ class AutoModeHITLMiddleware(HumanInTheLoopMiddleware[AutoModeState, Any, Any]):
                         selected,
                         # Classifier history never replays thinking blocks,
                         # so the Anthropic preserved-thinking binding would only
-                        # cost it the forced tool call `with_structured_output`
-                        # relies on.
+                        # add latency and cost to every review.
                         bind_preserved_thinking=False,
                         **retry_kwargs,
                     )
@@ -4843,12 +4877,18 @@ class AutoModeHITLMiddleware(HumanInTheLoopMiddleware[AutoModeState, Any, Any]):
         timeout_cm = asyncio.timeout(self._classifier_timeout_seconds)
         try:
             async with timeout_cm:
-                thinking = getattr(model, "thinking", None)
+                # Anthropic's native structured output constrains decoding to
+                # the schema. Forced tool calling only suggests it, and Claude
+                # intermittently wraps a valid verdict list in a JSON string or
+                # a placeholder key, which strict validation rejects and the
+                # fail-closed path turns into a denied batch. Models without
+                # native support (Claude 4.1 and earlier) reject the request
+                # outright, so they keep forced tool calling.
+                profile = getattr(model, "profile", None)
                 if (
-                    spec is None
-                    and getattr(model, "_llm_type", None) == "anthropic-chat"
-                    and isinstance(thinking, dict)
-                    and thinking.get("type") in {"adaptive", "enabled"}
+                    getattr(model, "_llm_type", None) == "anthropic-chat"
+                    and isinstance(profile, dict)
+                    and profile.get("structured_output") is True
                 ):
                     structured = model.with_structured_output(
                         _ClassifierBatch, method="json_schema"
@@ -6150,7 +6190,11 @@ class AutoModeHITLMiddleware(HumanInTheLoopMiddleware[AutoModeState, Any, Any]):
 
 
 class HeadlessMCPGuardMiddleware(HumanInTheLoopMiddleware[AgentState[Any], Any, Any]):
-    """Reject dynamically gated MCP calls when no approval UI exists."""
+    """Reject dynamically gated MCP calls when no approval UI exists.
+
+    A call passes only when a `PreToolUse` hook explicitly allowed it. A hook
+    denial is reported with the hook's own reason.
+    """
 
     trace_policy = TracePolicy(process_inputs=omit_payload)
     """Omit hook inputs from traces by default; set a `TracePolicy` to override."""
@@ -6165,13 +6209,22 @@ class HeadlessMCPGuardMiddleware(HumanInTheLoopMiddleware[AgentState[Any], Any, 
         self._tool_names = frozenset(tool_names)
 
     def _rejection(self, request: ToolCallRequest) -> ToolMessage | None:
+        from deepagents_code.hooks.server_middleware import (
+            hook_denial_message,
+            hook_explicitly_allowed,
+        )
+
         if request.tool_call["name"] not in self._tool_names:
             return None
+        if hook_explicitly_allowed(request.state, _tool_call_id(request.tool_call)):
+            return None
+        if (denial := hook_denial_message(request)) is not None:
+            return denial
         return ToolMessage(
             content=(
                 "This MCP action requires approval, but the current headless runtime "
-                "has no approval UI. Run it in the interactive TUI or choose a "
-                "read-only MCP action."
+                "has no approval UI. Run it in the interactive TUI, allow it with a "
+                "PreToolUse hook, or choose a read-only MCP action."
             ),
             name=request.tool_call["name"],
             tool_call_id=_tool_call_id(request.tool_call),

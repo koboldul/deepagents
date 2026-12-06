@@ -1,82 +1,14 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:2f3992fe522fd4102c5acfa6a46c919b02cf4bd3d0ac5e0f0c3f255a10d361db",
+  "pageVersion": "sha256:75de38734283c42ef5db2faa203532a15a8a3cf2978502dddc6642f6780ef778",
   "claims": [
     {
       "id": "claim_7da573d3acfd4e42a24d96f63c118dc3",
       "statement": "Monorepo development uses uv for interpreters/environments and per-package Makefiles as the source of truth for commands; uv provisions the correct Python interpreter automatically so there is no global Python version to pin.",
       "evidence": [
         {
-          "resource": "repo://libs/DEVELOPMENT.md#L60-L67",
-          "version": "repo-lines-v1:sha256:9a94421158ecf7af09110ccb27e5548f69c08e3a82edbe49bec6d57f5ad0f73c:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzU3OGZkNzcyM2NiNjk4NmU5YTVmYmM3YzU0Y2I3OGQ5ZTNkNGJlNDliYzQ5OWMxNGI4NTNjYjBmMmQyNmU0NCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMzVhOTQyMjY4NDBkM2I1NDczOGVjMmI2MDQzNGJhOGU2NjRiZTc3MzgyZjNiMjQzMzliMTA0MGM0MTk5MjA1YSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTczZmYyNTcxMWQ3ZDgxYTgzNzdlODRmOWE4OGZjMjYwMjU4YjcxNWE4YzkyOTY3ODIxZTk4ZjQ1NzRlNjRmOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZjQ4NDY1NTBmM2Y5YzAxMmVhZjE1OGI4NjgyN2IxNzgwNjZmNDcxZDBmOGM5MTViZWViNjZlNTNmOTJiYzgzOSJ9"
-        },
-        {
-          "resource": "repo://libs/DEVELOPMENT.md#L8-L28",
-          "version": "repo-lines-v1:sha256:4bee37fc27ef15395128d8fb4726584507d44cfe6157398a93ff97fe5011a589:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkOGZlZmRmNDI5ZDA4OTc5MzRmMzA2ZTJiYWIzOWQxYjZiZTI3Y2FhMzZmODM0YWIzYWFkNmMzZWNlOTk3NjMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA3MjQ4MjkwZmVkNTVmYzU0NmM0NmNmNjc5NzhmOGZmOWI2N2M1MjllMDY0YjZjNTdiM2M0YWFhYzJjZDk0YTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImNjMjU1MDZkMzk3YzA1MzEzYjE1ZDQyMmNjYzM3NzFlYTYwZjg5NmE1Y2M2ZjRjZWNlNTA2ZDBjZWNmZTg5NDEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhjNjI5YjAzMjEzZDZjNTY0YzBhNmI5OWE1MzVlNWU5MjNhM2MyYWM3NWFlOTgzYzY5N2UwZjJhMDlmNWE5ODQifQ"
-        }
-      ]
-    },
-    {
-      "id": "claim_3c78b0522be0486984970312712e0997",
-      "statement": "The monorepo separates the core `deepagents` SDK, terminal `deepagents-code`/dcode product, ACP integration, evaluation suite, experimental Talon host, and provider integrations into independently versioned packages under `libs/`.",
-      "evidence": [
-        {
-          "resource": "repo://libs/README.md#L6-L30",
-          "version": "repo-lines-v1:sha256:a3604bb00a7fd4b6a7248fa8fd0614db0b898bafea5adffe54e9640301618d7f:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQzMzgyNDRmZTdlNDQ0ZTYyNDE0ZTFhYjI1Y2NlMzc0YmU3NGE5ZTQ2ODZhN2NjZGI0ZDU5YThkZjVmYjNiMTUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImUxZmUzM2MwMzdmNGUyNmU2YjllZWNiNWMyMDgxMWQ4N2IxNmEyZjI4NWI1ZDBkMDdhNTIxZTdhOTljNmVkZmUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJjZDIyMzM3OTI2ZWEwOThlODhmMWYyYjczY2U0ZjUzMTU1MzQyOWI0NDBkMDc1NDVjYWI1Yzk2NGIyMzgxMjEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjoyLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQ1OWRiNTc1M2M3YmZmNDY2NjNjYTBlMzc5ODZjNWYxY2UxYWZkMzNhYjk4MDg0YTM2M2M2ZjBiM2JjNWQ5NzEifQ"
-        }
-      ]
-    },
-    {
-      "id": "claim_95264e2a3dba4dd9846f764433c99416",
-      "statement": "The Deep Agents SDK is an extensible, model-agnostic agent harness built on LangGraph and provides bundled capabilities including subagents, pluggable filesystem backends, context management, persistent memory, human intervention, skills, and tools/MCP support.",
-      "evidence": [
-        {
-          "resource": "repo://README.md#L24-L42",
-          "version": "repo-lines-v1:sha256:8b485d6f721e33c309d1d7767910ae82798f87b21cccba854edf5a82bbde798a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA0MTlmYjc1NTEzOTcwMjRlN2M4NWY4YmRhNjk0NmZjYWQwOGU3ZDliOWIyMGZkYTVmY2NmOWE4ZTA5Yjc5YzgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ0MmEzNTc5NmU5MTJlZTk4YmQzMDNmNzM4OGYwMDc0MmNmOGI3ODQ1OTRmYjY5ZjhjMmYwN2Q1MzBkNzRjYmYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI3YzkzOGNmZDIwZDhjY2Q1M2I5NWQwZGQ2ZTQxYzIxYTQ5ZDY2OTUzMmM2NDA1MTcxMTI1OTYyZTcxOTQwZjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZjZDZhOGZhMGQyZmI4YTZhNTE0N2Y0YmJkOGYxODQ5OTY0MTllNzk5Zjc4ODU0ZjYxOWIzYTVjZGU5YTBiMTQifQ"
-        }
-      ]
-    },
-    {
-      "id": "claim_1c2b6f5ad510470ca2bc97390e6422d6",
-      "statement": "dcode is a pre-built terminal coding agent layered on the SDK, with an interactive TUI, conversation resume, remote sandboxes, persistent memory, skills, headless mode, and tool-call approvals; by default it trusts the directory from which it runs.",
-      "evidence": [
-        {
-          "resource": "repo://libs/code/README.md#L30-L49",
-          "version": "repo-lines-v1:sha256:942bb184e1580f8530f00fa28d7d02e64a3851ed4c20167802fa93724b4a65a0:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ1OWU2YjM5ZmQ1YzA1YjkzYjgyNTUyNjExM2FkNDUzOGU4NTU1MThlOTc0YTVjYzk2ODhjOTA0OWQ4MmZkNjkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFiMzEwZjk1MDdjZjEyM2U2ODEzNzVkMDMzMGJjYjA2Y2Y1N2Y5YmY0MGE0ODE2ODdiMDNiOWVmODg2MTRmMGUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE5NzZlNDdiNzdlMjM4NmJmZjNjMzY2YjI3ZWJkOWNlZTNjMmQyYzQ1OTNlYWQzYWJjYjA0YzcwODg4ODQ2ZTkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI3NzNmZDM4MTFlNGE5NzYyMDY4OGNiNmE2MmIwNzAxMjM0NjI0MTA5ZWRmOTJhNTQzYTMzODlmMTM5MjRlNmYifQ"
-        }
-      ]
-    },
-    {
-      "id": "claim_4d31e1d7e9544bbfbfa78974e7eda68e",
-      "statement": "The ACP package connects a Python Deep Agent to ACP-capable editors and can also expose dcode's prebuilt coding agent as an ACP server over standard input/output.",
-      "evidence": [
-        {
-          "resource": "repo://libs/acp/README.md#L1-L10",
-          "version": "repo-lines-v1:sha256:a543b8083357e42719d459184078d6af55385dd41bb4fe6651b8ea63c690cb38:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZmNjg5YzQ0Mjk4Mjg2YmQwYjMwZGJmOWI1Y2ZiOWNhYTFmNzdhMDgxZTRlNGI0YzFjZjAxNzdmYzBkMGJmNDQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM5ZDNkMDhhNjcwMjQ5OTI3MGQwMjk2N2QwNGFmYmRkZTE3NzQ0ZGY5NDg3OTkzZTAyMDYxYmM2NTAwODdhNWMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk0OWEwMzM2ZDNkZmNhYTExZjZjMWZlZGE1NzBjMGI4ZjFlYjA1OWY0Yzk4NDQzYzEzNzEzM2VhZmY3ZDkxODIifQ"
-        },
-        {
-          "resource": "repo://libs/acp/README.md#L137-L175",
-          "version": "repo-lines-v1:sha256:3d54f033d4beb1f5543a6fe522ceaf1b86cba5a1e9fb22b99eee4246c7cfb686:eyJzZWxlY3RlZExpbmVDb3VudCI6MzksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFkY2YyMmEzYWEwZWRiY2ZiYjM2ZmViYjMxZjQyYzI5Y2I2YjRlYmQ5Nzk2M2MyYjAzYjFlNTk2MTI2Yzc5NTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRiNDQ3NDBjMmFhZTlmNzQ5YmEwMGQ3NTg3OTA1ZjljNmM3OGRlNjgzMGQzOWZmOTljMTE3ZTVhNzdmMjI4YjciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjVlYThlMTRiOTIwNjg1YmVjMWE4ZjE2NmY5ZThiOGMwZDBjOGMyZjdlYzVlZjNlNzEzOThiODc2YmEyYjcxYjUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk3N2RmMTQwNjQ2YTljNjA0ZDc1MjllZjNjMzc5ODZmZDQ1ODM5YWU0ZTI0NzRiY2UyNDhjYjZlN2QwY2NkMGYifQ"
-        }
-      ]
-    },
-    {
-      "id": "claim_256f810d0d67470a83ee412f2de8adb3",
-      "statement": "The evaluation suite runs agents against real LLMs, captures tool calls, file mutations, and final responses, scores correctness and efficiency, and includes Harbor integration for sandboxed benchmarks.",
-      "evidence": [
-        {
-          "resource": "repo://libs/evals/README.md#L1-L8",
-          "version": "repo-lines-v1:sha256:93400fda4e778c601bba64b213e8883ebca8ea4c1fee989f661ee59d812f1a1b:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODI5MWY4Y2ZjM2RjNDJiY2U4M2EzY2JiN2M2YWU1MDlkNmQyYzgyNjYzYjdhNWM4YzU3YTFiNTk3OGM5ZjkxNSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjAsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNTNjNjAyZTY2NDU5ZDJlMjI1NDI2NzM3ZWQ1NDY2NTJjM2QzMWQyM2Q0OTdjYjU1YWM2ODQ1MWU4MmU4ZjU0ZiJ9"
-        }
-      ]
-    },
-    {
-      "id": "claim_57abb6df38334501a9a62aa55957dde6",
-      "statement": "Talon is an experimental local host whose single event loop owns channel adapters, cron schedulers, and the agent runtime; it is not a production or multi-tenant security boundary, and channel access is equivalent to access to the operator's agent, credentials, MCP tools, and host resources.",
-      "evidence": [
-        {
-          "resource": "repo://libs/talon/README.md#L1-L15",
-          "version": "repo-lines-v1:sha256:fbf61f4af9cf49ff30603e8a3800fe2564e59941dbedafae0316fa8ec2bc73a8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc3ODJlZmZkZmNkNWY5YjQ2OTIxNTFhY2NiNmI0NDUyYTA3NjdlMjFlMTFlNTNmODRhYmRlYTYyMmFkM2FiNjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ3NWZjZGE4NDVmNWRjZGQ3ZmI2MTNlZWMwODhjNTA0Y2ZmMTE5NWFiMGIwMmM0OGY5MzE4NThmYWU4M2Y3ZDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjcyMTA2ZGE4ZDU4NWJiYzY3MTZlYjFlMzE1NzVkY2Y3MDJjMWQ2MmRjYTI0ZTVkM2JlNmRiYTk3ZmU5N2Q3OTYifQ"
+          "resource": "repo://libs/DEVELOPMENT.md",
+          "version": "repo-file-v1:sha256:be4ac21db6cf4ee36bb5dcbfb20dbccc337406f9b60cc139f81ee1fe62b16ec8"
         }
       ]
     },
@@ -85,110 +17,232 @@
       "statement": "Repository tests should be network-free and deterministic under `tests/unit_tests/`, with `tests/integration_tests/` reserved for networked integration contracts; unaccepted pytest warnings fail the suite.",
       "evidence": [
         {
-          "resource": "repo://AGENTS.md#L77-L95",
-          "version": "repo-lines-v1:sha256:b63372845dddf71fc708720e93a2605f9091d82b8e0c04ccd692bb8b789fd51b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY0NmI4NzJmN2YwNGIyNTNhMTkxZWIxZGExNWE2MDI0ZjdjZjE5NTNmZDNhYjM4MWU1MjkwYmU0YTYyNDAxNTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ3Yzk1ZGExNmJkMzBjMTJlZTcwNzBkZGI1YTBjMjg4YTQwMzMyMDM0NTExZDE3OTBiM2NmMWIwZTE3YWMwMWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjlhOTA4ZDNmNzM2NGVkZmYyOWY5NDI5ZWVkMzIxNDRiNTUzZGQxYTc0M2YzMjFjMWM3NGY2NzZmMjEzYjY3ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImYzMzRmZjEzNjg4MzgzMTMzODRlZmUzZDZmM2RkOTE5NWRjMTg2NzFjMjlkNmQzZmZlNjllMTEzNTVkMmIxOWQifQ"
+          "resource": "repo://AGENTS.md",
+          "version": "repo-file-v1:sha256:a704783dd1c17284f6cb7bea78cb52e1018850b0057d842e47319c1162a56afe"
         }
       ]
     },
     {
-      "id": "claim_9adba37ceb2c48a391327c50daeff35d",
-      "statement": "A new partner package must be wired into repository surfaces including issue forms, dependency automation, package labels, CI, release management, and relevant integration and secret matrices in addition to owning its own environment, manifest, Makefile, and tests.",
+      "id": "claim_ec58de75484c4ea292134624f08a4d95",
+      "statement": "Each package has its own `pyproject.toml`, `Makefile`, and README, and its local source and tests are the authoritative place to determine how to change and validate that package.",
       "evidence": [
         {
-          "resource": "repo://libs/partners/AGENTS.md#L1-L25",
-          "version": "repo-lines-v1:sha256:34a9fbced5f655cc34c107caf5dc9b1eff12b3d491d5a6cba1f509d51e1585ad:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImUwYzczZWNhNjUzMzllM2E5NDJjMzViY2MzOGMxN2NjNTJmOGYxOTk3YmNjNzdiZDUwMjc1MDNlMWExZTUwODYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVmNzBlMzM5NGQ0OTRiOTRlYzNjNDliNDBmZTVmZjFmNmNlOTcwZTJlMjJkYWMzYzJkMjc4NDhmZWRjMTgxZDUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+          "resource": "repo://AGENTS.md",
+          "version": "repo-file-v1:sha256:a704783dd1c17284f6cb7bea78cb52e1018850b0057d842e47319c1162a56afe"
+        },
+        {
+          "resource": "repo://libs/DEVELOPMENT.md",
+          "version": "repo-file-v1:sha256:be4ac21db6cf4ee36bb5dcbfb20dbccc337406f9b60cc139f81ee1fe62b16ec8"
         }
       ]
     },
     {
-      "id": "claim_8b19207a41a940c8a0abc5b905652a41",
-      "statement": "Repository automation is organized under `.github` into workflows, composite actions, scripts, issue templates, and release/labeling documentation; labeling workflows apply package, integration, priority, and PR metadata labels, while helper-script tests mirror their production domain layout.",
+      "id": "claim_f1b61b2fd1c04cd88a72d87a8f170d2b",
+      "statement": "Package requirements, uv sibling-source mappings, and package-local lockfiles are distinct layers: published dependency constraints are separate from development checkout wiring and generated project resolution.",
       "evidence": [
         {
-          "resource": "repo://.github/LAYOUT.md#L1-L18",
-          "version": "repo-lines-v1:sha256:6e8baab71361153e6cd60051a4a1a29668c96331b7c8a4f87891682362c471b1:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIzMGYwYmZhNTRkYTZlNGNjMWJkNTI0MjAyNzRlNjE5MjczMGNkMGFiZWFkNDU4NTg5M2NiMjVlOGI1NjJhMGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjliMDg5YmZmZjMxMDQ0M2VhZWZkYjBlM2M0YzFiZGEwMzRjODNhOWI2ODQxNjgxNjhmZGRiNjczMDQyYzU0NDIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE5OTE4MDdiNWJjMDU2OTJiNTY3ZWI3YjVlZTg3YjEwMjlkMWU5YzllMzA0NjE5M2FhZDQ5MGRmMGYxNzg5OWMifQ"
+          "resource": "repo://libs/DEVELOPMENT.md",
+          "version": "repo-file-v1:sha256:be4ac21db6cf4ee36bb5dcbfb20dbccc337406f9b60cc139f81ee1fe62b16ec8"
         },
         {
-          "resource": "repo://.github/LAYOUT.md#L31-L43",
-          "version": "repo-lines-v1:sha256:7757dab8dffa87673702b973d7aeea7ebfeee2134a9ed7f1aa4ecf15afe2da6a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ4YjkyNmI0NjY0NWVjYTNkZDRkMzBjNDE2MDIyYTU5ZjAyNmRlOGQ0Mzk4MTk0YTA3NGE3NTcwNzI5MTZmYTkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRjMjllYTI5ZWZjNmE2Yzk1ZGRmMTAzYzNlYmI2ODhjZmVkZDM0MzY5ZjRjOGJhYmFjMGU4YTcxYTcxMjY5YjgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImJmOGU5MGIwMGFhZTNmNjA3MDI4YWM3NDlhYmE1MWQ3MDViM2Y2YzI3NGQwNWMxMTAxNjY0NmQ2OGRlMTk0MmYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImMyYjZkMDhjZmEwNGZjYjU5NDRmNGVlYzQ2Yzk1ZjIxODUwMDVkOTIzZTY3ZjE4NWZmZGY5NTk0YzRmMDE2Y2YifQ"
-        },
-        {
-          "resource": "repo://.github/LAYOUT.md#L61-L97",
-          "version": "repo-lines-v1:sha256:cd45b58ccf99033cfade8023bb3ae647ca30105e5d2ad14b51af8ddf900ab3d3:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE0YmRlMWI4MmJjMDBjOGJhMTYzZmY0ZmMyMjhiNTY0NGIxZTE1NGVlNjRjMTU4NzBhMDkxOWY2ZjRkOWVkZjkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI3MWY3ZDMzOTc5OTlhYzYwNTM5NWYwYjQwYzkzNDMzMzE1MDU5MDlmOGI1Y2ZmYjY2NmI2OWUyYjM1OTYzMTYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImJlZGI5YzNjYmQ1ZmRhZDBiNmM2NGIyMjMwOGEzZjYzZmEwODY5MmM4NjMwNDUwYzUxNDFhOTkyMjI4MGM1NTIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImU4YWMyODU0YWY4ZWZmM2IzNDQ1Nzg0OTRiMTBjNjAxNDZiZGM0OTU1YzcwYWMxNmU2MDkzYmI2YmQyYTUyYWQifQ"
+          "resource": "repo://libs/evals/pyproject.toml",
+          "version": "repo-file-v1:sha256:f0674e3d071ce5f1dc8b60b63d87f971a4b87a67b31a74b35391cc175ca56c13"
         }
       ]
     },
     {
-      "id": "claim_c0c30ba87df04a69ae2f2b07661e589e",
-      "statement": "The package runtime requirements are package-specific: Deep Agents and ACP declare Python 3.11 or newer, while Code and Talon declare Python 3.12 or newer.",
+      "id": "claim_bbd579d2aa3248ee9b606a23da336fe3",
+      "statement": "The targeted lockfile refresher computes the changed package and transitive reverse consumers from local uv path sources, locks each with the repository checker's selected interpreter, and selects Python 3.14 for Talon, dcode, ACP, and evals.",
       "evidence": [
         {
-          "resource": "repo://libs/acp/pyproject.toml#L5-L11",
-          "version": "repo-lines-v1:sha256:1c98b5f3166d057b5f70cad734bd80c18dc4b88eabff40c11ba68bf87a441d2e:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzAyYTgxYzM4MzZlZGVmMmQwYmExMWQyMzUzZmI2ZGFiYzc3NzE1MGE3Y2E4M2VhMGQ5ZTlhNzAzMTNmZWFiYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDgwMTMwZTg0MGQzYWI0MTM5YmYxNjY4NGUxMDQyZjUzOTMzZGIxYzA5N2M5N2Q5Y2EzMmE5NmI2MTlhOTIxNiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZjEzN2FhYWFjOGFmNGYwY2JiMDhhNzFmNmU1NGMyOGZiMGE0ODFiN2VhZGVlYTEyMTM0YzQ3Mzg3NTM0ZTdmOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMmZmZGRiZWM1NTE3ZTllNmMyYzQ2MjMxN2I2MDRmOWE5ZWFjZDY4OGQ3YjdjMTFlNWQyMmMzMmVjYzQ5M2Y3YSJ9"
+          "resource": "repo://.github/scripts/checks/check_lockfiles_pre_commit.py",
+          "version": "repo-file-v1:sha256:06179e3332dbee392bde04770570c2d75e59d62877bfce07c7d642de87cfa213"
         },
         {
-          "resource": "repo://libs/code/pyproject.toml#L5-L14",
-          "version": "repo-lines-v1:sha256:ad4ba25fedb253289a4ad5e2d98a08b5d9d420826623a171b9499bf085703a85:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjcwMmE4MWMzODM2ZWRlZjJkMGJhMTFkMjM1M2ZiNmRhYmM3NzcxNTBhN2NhODNlYTBkOWU5YTcwMzEzZmVhYmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZhMjczYzUzYjJjMGIyMWZhMGYyZmU2YTUyZmZlZDQ3OGU5MjI3YWQyYjVmMTUzZWYwMDNhNzI2NTdiNzQyMDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImYxMzdhYWFhYzhhZjRmMGNiYjA4YTcxZjZlNTRjMjhmYjBhNDgxYjdlYWRlZWExMjEzNGM0NzM4NzUzNGU3ZjgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImE0YzZmNDE2ZTEzZWYxOTEwMDJkYmNhZmRhOTNiMTU2ZmI3Y2EwMGIyYmU4MWQ4ZGNlMWE4NWRiMzgxNDY3NmEifQ"
-        },
-        {
-          "resource": "repo://libs/deepagents/pyproject.toml#L1-L9",
-          "version": "repo-lines-v1:sha256:9e7f79b453d0715805e5cd75372c44c3a5d9fc854e1206bb86b73e34efb62ca9:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzAyYTgxYzM4MzZlZGVmMmQwYmExMWQyMzUzZmI2ZGFiYzc3NzE1MGE3Y2E4M2VhMGQ5ZTlhNzAzMTNmZWFiYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZDc2ZDA3ZjI2ZjI5ZWJlOWViNDkxNGI3YzZkYzg5ZTlmMzE5ZTUyM2QwYWIwY2I5MDdlNGRjMTQ5ZmY1N2UwNSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjAsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYjRkOTI5OTJkYTU3M2NjYTRlNTk5ZmE1N2JmMzgzMmZlZDI0OGNhMzk5ZGU4MGEzMjY5MDdmNTA3MmVkNzkwYyJ9"
-        },
-        {
-          "resource": "repo://libs/talon/pyproject.toml#L5-L11",
-          "version": "repo-lines-v1:sha256:d61208dcce31d3e34954060a71ea596e364d591a41381313958dea55b23aaa2e:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzAyYTgxYzM4MzZlZGVmMmQwYmExMWQyMzUzZmI2ZGFiYzc3NzE1MGE3Y2E4M2VhMGQ5ZTlhNzAzMTNmZWFiYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDgwMTMwZTg0MGQzYWI0MTM5YmYxNjY4NGUxMDQyZjUzOTMzZGIxYzA5N2M5N2Q5Y2EzMmE5NmI2MTlhOTIxNiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZjEzN2FhYWFjOGFmNGYwY2JiMDhhNzFmNmU1NGMyOGZiMGE0ODFiN2VhZGVlYTEyMTM0YzQ3Mzg3NTM0ZTdmOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZDM4ODEwOTBmZTM5ZmUyNmQ3MWQ3OGI2NjU4ZTUzZDJjMzMxNjBjNzc2Yjg2NDE2NzU0MmQ3NWZiYjlhZjViOSJ9"
+          "resource": "repo://.github/scripts/checks/refresh_lockfiles.py",
+          "version": "repo-file-v1:sha256:4981d7b3656ace80e7c6a90e8282391dd4902d50dfa810e541386ac3c10d17b6"
         }
       ]
     },
     {
-      "id": "claim_59bc2807be3440409dc576bbf10b6bdd",
-      "statement": "Talon uses host shell and filesystem execution unless an operator selects a sandbox; a sandbox startup failure exits rather than falling back to host execution, and MCP tools and channel media remain host-resident.",
+      "id": "claim_18c00d71b2b146638d24f36145a6b992",
+      "statement": "The targeted lockfile checker checks only packages named by supplied paths (or all discovered packages when none are supplied), and reports an executable non-check `uv lock` repair command for an out-of-date lock.",
       "evidence": [
         {
-          "resource": "repo://libs/talon/README.md#L32-L53",
-          "version": "repo-lines-v1:sha256:2f430ea9661bdad4a3c52adc644027abf256ec650af4ce320d52a1123cfc17d9:eyJzZWxlY3RlZExpbmVDb3VudCI6MjIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU5OTk3OTgzZjdkMGYyYzY0N2MwNjAwYjJjMjU3ZmJlYzYyYTJkOWQyNDE0ZTE3ZjU3YzcwNjQzODA3Nzk1N2EiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZiOWNhNjA0MmMyMTEzZGU3ZTc0NDEzNWE2OTNiYjRiZDA3NDNhY2U2MzRiMDJjYzlmN2M1M2U1NjM3ZTg1NWYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjczMWExMzdjNTg3MzkzNzJiMWQyMjZlODE1NGZjOTI4NGE1ZjRjZWJlOGY0NTJhNTBkYzI1ZjkyYTQ5M2U5NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjEyZGIzYjkzZTg3MWJmM2VhMzQ3N2ZjNDQwNTI4YTIxOTdiYzIwOGMyNDFhZGMxODZhZTk3ZTQ0MjlhNTM5MjYifQ"
+          "resource": "repo://.github/scripts/checks/check_lockfiles_pre_commit.py",
+          "version": "repo-file-v1:sha256:06179e3332dbee392bde04770570c2d75e59d62877bfce07c7d642de87cfa213"
         }
       ]
     },
     {
-      "id": "claim_ce8c43cecef845f2bcc3018fe4925628",
-      "statement": "The release manifest independently lists Deep Agents, ACP, Code, Talon, and the Daytona, Modal, Runloop, Vercel, and QuickJS partner packages.",
+      "id": "claim_5be19fac17ee4ea0b5a078eb4f901d39",
+      "statement": "The `deepagents` SDK supports Python `>=3.11,<4.0`, while dcode (`deepagents-code`) requires Python `>=3.14,<3.15` and pins its SDK dependency to `deepagents==0.7.44`.",
       "evidence": [
         {
-          "resource": "repo://.release-please-manifest.json#L1-L11",
-          "version": "repo-lines-v1:sha256:6c0617deabad55f039e81c3bd8108934d4101aa8cbe8650b1cb028a530526c33:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE2ZmIwOGZkYTFhY2I5NTdiNjExNmJkMzc4MTFhMWZlNDFhMDE2MTFjMDYzMWVkYmY3ODZkNjg4OWEyN2E1NWMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+          "resource": "repo://libs/code/pyproject.toml",
+          "version": "repo-file-v1:sha256:fe3b9a0d5953a640ff699d0d89efcc1548fff61f1481352a8a1ed4896be17758"
+        },
+        {
+          "resource": "repo://libs/deepagents/pyproject.toml",
+          "version": "repo-file-v1:sha256:76fe16872ec8354f06795e8d57bf90f5d8f38a20938a6d53be7e3721b359bf85"
         }
       ]
     },
     {
-      "id": "claim_6bd3e05aff664fb68ed2913e194d4c73",
-      "statement": "`deepagents-code` is at version `0.1.80` and `deepagents-talon` is at version `0.0.9`; those project metadata versions match the release manifest baselines and current changelog headings.",
+      "id": "claim_b11d5d321ce949e9b16d81d6d248edf6",
+      "statement": "The reusable Check Lockfiles workflow runs the targeted checker with no path arguments, so it validates every discovered package lockfile in CI.",
       "evidence": [
         {
-          "resource": "repo://.release-please-manifest.json#L1-L10",
-          "version": "repo-lines-v1:sha256:0140de27d83f2bdd2a0ea10dd5326c5c0b0185010fbc60d3f803fb979b85a97d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE2ZmIwOGZkYTFhY2I5NTdiNjExNmJkMzc4MTFhMWZlNDFhMDE2MTFjMDYzMWVkYmY3ODZkNjg4OWEyN2E1NWMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU5Y2NiZWZjOGNlY2FkNjU3MjAzODI0OTUzODIwOWM2OWRjYjc1ZmVkMzMyMWY1ODVmNWUzZDhhZGM1MDY3ZDkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjoxLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEifQ"
+          "resource": "repo://.github/scripts/checks/check_lockfiles_pre_commit.py",
+          "version": "repo-file-v1:sha256:06179e3332dbee392bde04770570c2d75e59d62877bfce07c7d642de87cfa213"
         },
         {
-          "resource": "repo://libs/code/CHANGELOG.md#L3-L6",
-          "version": "repo-lines-v1:sha256:5917ac33cc753fe8e514ef83f8c327cbb8abbe6565fadeffb88e06f0c3c14eb8:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMGM4ZjAyZTA0MzFhMzQ1ZWNlOWEzMThmMGMzMmVlODJiMTJkM2JjNDA5ZWFmZDMyNzZhZDE3NGRkNzJiMjJjMCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjIsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTAwN2ZjNGFmYmVlZTEyNmNiNWZmNmZlZDcwZGYxNDhmZTE1MmYwMTAyMDNhZDM0NzcwZGFlNDZkODhmZWNlMyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMGZmYWRhODM2NWM1NDdlZjk5ZjU2ZmNjNTI3YzQ4NjYzODQ3ZDJjYmY2YmZhMzU2ZjNmYjUwNDJlMjY5ZDhmNCJ9"
+          "resource": "repo://.github/workflows/check_lockfiles.yml",
+          "version": "repo-file-v1:sha256:57ee0a0e372b4193b593960045b56a126041fff8016b855246fdcc90cfde2184"
+        }
+      ]
+    },
+    {
+      "id": "claim_1859e6949a7c4922a98feb9b81d306a9",
+      "statement": "The release manifest maintains separate release baselines for `libs/deepagents`, `libs/acp`, `libs/code`, `libs/talon`, and each listed partner package.",
+      "evidence": [
+        {
+          "resource": "repo://.release-please-manifest.json",
+          "version": "repo-file-v1:sha256:3b5f4c4f9c6b9c0c5852480c4870c5ec6cae3372568e7441cd2d55926aeff031"
+        }
+      ]
+    },
+    {
+      "id": "claim_be8d91fb2a5442fcabac908448ccf8ed",
+      "statement": "The release manifest baselines are deepagents 0.7.45, ACP 0.1.0, dcode 0.2.16, Talon 0.1.2, and partner packages Daytona 0.0.9, Modal 0.0.8, Runloop 0.0.7, Vercel 0.0.2, and QuickJS 0.4.0.",
+      "evidence": [
+        {
+          "resource": "repo://.release-please-manifest.json",
+          "version": "repo-file-v1:sha256:3b5f4c4f9c6b9c0c5852480c4870c5ec6cae3372568e7441cd2d55926aeff031"
+        }
+      ]
+    },
+    {
+      "id": "claim_d9992d84e23545f992a5780020f1349b",
+      "statement": "The `libs/` packages separate core SDK, ACP integration, evals/Harbor, dcode, Talon, and provider or sandbox partner responsibilities.",
+      "evidence": [
+        {
+          "resource": "repo://libs/DEVELOPMENT.md",
+          "version": "repo-file-v1:sha256:be4ac21db6cf4ee36bb5dcbfb20dbccc337406f9b60cc139f81ee1fe62b16ec8"
+        }
+      ]
+    },
+    {
+      "id": "claim_7ed53116b6a6457e911173b209a511c0",
+      "statement": "Release-please creates or updates a separate draft release PR per managed package from conventional commits on `main`; merging that release PR triggers the publish and GitHub-release workflow.",
+      "evidence": [
+        {
+          "resource": "repo://.github/RELEASING.md",
+          "version": "repo-file-v1:sha256:164285452b79812a732bf71bf2bbf52658849aca2e28ada030a17471a8e3f97d"
+        }
+      ]
+    },
+    {
+      "id": "claim_e358ba50165045c792f796c4d991e640",
+      "statement": "If dcode requires new SDK functionality, its exact `deepagents==` pin must be updated in the feature PR rather than deferred to release time.",
+      "evidence": [
+        {
+          "resource": "repo://.github/RELEASING.md",
+          "version": "repo-file-v1:sha256:164285452b79812a732bf71bf2bbf52658849aca2e28ada030a17471a8e3f97d"
+        }
+      ]
+    },
+    {
+      "id": "claim_2f8360554ba9453c96bd2e0271db85f3",
+      "statement": "The SDK manifest identifies `deepagents` 0.7.45, while the repository README uses `create_deep_agent` as the application construction entrypoint.",
+      "evidence": [
+        {
+          "resource": "repo://README.md",
+          "version": "repo-file-v1:sha256:738b16b9e3451b3e51f2818baa8e5c752960495b938c2b3ed4011c816fe9718d"
         },
         {
-          "resource": "repo://libs/code/pyproject.toml#L5-L14",
-          "version": "repo-lines-v1:sha256:ad4ba25fedb253289a4ad5e2d98a08b5d9d420826623a171b9499bf085703a85:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjcwMmE4MWMzODM2ZWRlZjJkMGJhMTFkMjM1M2ZiNmRhYmM3NzcxNTBhN2NhODNlYTBkOWU5YTcwMzEzZmVhYmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZhMjczYzUzYjJjMGIyMWZhMGYyZmU2YTUyZmZlZDQ3OGU5MjI3YWQyYjVmMTUzZWYwMDNhNzI2NTdiNzQyMDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImYxMzdhYWFhYzhhZjRmMGNiYjA4YTcxZjZlNTRjMjhmYjBhNDgxYjdlYWRlZWExMjEzNGM0NzM4NzUzNGU3ZjgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImE0YzZmNDE2ZTEzZWYxOTEwMDJkYmNhZmRhOTNiMTU2ZmI3Y2EwMGIyYmU4MWQ4ZGNlMWE4NWRiMzgxNDY3NmEifQ"
+          "resource": "repo://libs/deepagents/pyproject.toml",
+          "version": "repo-file-v1:sha256:76fe16872ec8354f06795e8d57bf90f5d8f38a20938a6d53be7e3721b359bf85"
+        }
+      ]
+    },
+    {
+      "id": "claim_186f9f87bf244351b3e3b807a8b35ef3",
+      "statement": "`SkillsMiddleware` accepts a source that is either a skills registry or a single skill directory; it loads sources in order and later same-named skills override earlier ones.",
+      "evidence": [
+        {
+          "resource": "repo://libs/deepagents/deepagents/middleware/skills.py#L906-L916",
+          "version": "repo-lines-v1:sha256:9258672a5c471c4ea8169a344eb122a7c90bd7d33e6434373acb010ecb839af9:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFjZGMwNDYzMmJhMmZhNzVjMTcwNmQ2N2VjMDgwODVjZDhhNDdjMTMwMGIwZjI5OWNmZDM1ZDAxN2M2ZmVkNjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZkY2Q2MmUxN2E2ZjEyMTViNTNiZjc0MzFkZWMwNDRkMDE5YzkyMDVhY2I4ZjQwYWFiNDFkMDgxZDJjMjA2NmMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYxMzVjNzRhYzEyMjhiNGVmZTYwZWIyNmJjZGQ2NmFkZmQ1MDQyNWYyYzBmNTU3ODY2Njg5YTFmMTgyNzI1MTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRmYjgzMDZkOTE4ZDgxYWJiOTViOTE3ZDlkZDU4ZTdhZDdmOTkwN2ZjOTY2MDMxNTYwMDc3MjlmMzBmNTY2MzkifQ"
         },
         {
-          "resource": "repo://libs/talon/CHANGELOG.md#L1-L4",
-          "version": "repo-lines-v1:sha256:058e17b7dc409990a8d9e42bdec5e5db4fd3864d47b38cd967052a7d661fa1e1:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiM2U3OWM0Y2FmYjUwNGEyMWY4OTEzZTRlMGU2NmYyZmY3YjExOTJhMTI3YzZmNTY0YWFiMzc5YzhiNWZhOWJkZCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjAsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMGYwMmU5NWE4OTJlNjlkZDcwZTMxNTBiYjQxNjYyZGUxMGEyZjZjMjkxZTY0Mjc4MWExOWIzYWQ5YzhjNGRlOCJ9"
+          "resource": "repo://libs/deepagents/tests/unit_tests/middleware/test_skills_middleware.py#L1464-L1510",
+          "version": "repo-lines-v1:sha256:025ff705077a6d76c0855d45c8d0ca324f003c39f67767354b6cd2f33eb597c1:eyJzZWxlY3RlZExpbmVDb3VudCI6NDcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEzMjI5NzE0NDEwZWM5ZTY3YWEzNGMxYzczNDJiMmE0ZGYxMTlkMjU4NDJiMzYxNWE4OWM1YzNiOWNjOTA3MGYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ4OTNmNDBlMzc4MWViODk2YzgyZDA0NmEwODA2N2ExMWUzNWNkZjJmMWRmYWYyNmZlYTkwYjhkYjY2NzY0MTMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImU1ZWRkM2Y5YjAwMjg4MTM5OTY4N2UxMmRkYjM4ZGFjYTQzZGZmNTg1MDNhY2U1NTA4ODNlNmYzNGNiNWM1YTgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImZiNDkzOGQ0YTgyMTIxOGUxMzBhOGUxMzI3ZmM1MzUwMmE1OThhNzQzYmUzMDZmYzQ3NTljZjE1MzQxMDYxZTUifQ"
         },
         {
-          "resource": "repo://libs/talon/pyproject.toml#L5-L11",
-          "version": "repo-lines-v1:sha256:d61208dcce31d3e34954060a71ea596e364d591a41381313958dea55b23aaa2e:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzAyYTgxYzM4MzZlZGVmMmQwYmExMWQyMzUzZmI2ZGFiYzc3NzE1MGE3Y2E4M2VhMGQ5ZTlhNzAzMTNmZWFiYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDgwMTMwZTg0MGQzYWI0MTM5YmYxNjY4NGUxMDQyZjUzOTMzZGIxYzA5N2M5N2Q5Y2EzMmE5NmI2MTlhOTIxNiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZjEzN2FhYWFjOGFmNGYwY2JiMDhhNzFmNmU1NGMyOGZiMGE0ODFiN2VhZGVlYTEyMTM0YzQ3Mzg3NTM0ZTdmOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZDM4ODEwOTBmZTM5ZmUyNmQ3MWQ3OGI2NjU4ZTUzZDJjMzMxNjBjNzc2Yjg2NDE2NzU0MmQ3NWZiYjlhZjViOSJ9"
+          "resource": "repo://libs/deepagents/tests/unit_tests/middleware/test_skills_middleware.py#L662-L676",
+          "version": "repo-lines-v1:sha256:3db5e9feeddcef6bb28193ae000859d61338a21c759cfd641e8de0eca681de89:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM1ZWMzOGE0ZDc2NTFkNWMwNmU3MWJiYzc2ZjY0MzZkMDM1NGFhNTI2YzYxMjZmNDFmNTNlODMxOGEyZGQwNjAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjYyMDE3MTEyMzNiNGJmMDg5Zjc3ZWE1MGM4ZGIyMGI0NmQzMWE3Mzk3MjYwYjY0ZTkwYTc1MmMxYTNlYjJlMzEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjlhODJlYmU5ZWQ0MDdjM2E2YmE0YjAwMzQyOTJiYWE1MmMxMWNlNWFlMjg2MTA3NDAyZGU0NzkyZWVlY2FjZmMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImEwMzA2ZDljYzg3YTdkOWMxM2FlNzhjNDEzZDQ3N2Y0YTFjODJhNTk0YjU5NTcxNmQ4YzNkOWRmNmU3OGM5YjIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_dfc06660cb22452bbc8b93eaa74f2618",
+      "statement": "A skill source may be a bare path or an explicit `(path, label)` pair; bare-path labels derive from the leaf except that `built_in_skills` maps to "Built-in" and a `skills` leaf derives its label from the parent.",
+      "evidence": [
+        {
+          "resource": "repo://libs/deepagents/deepagents/middleware/skills.py#L203-L211",
+          "version": "repo-lines-v1:sha256:a62683013ddb8aec8132f40b8e2399dd16cdc3379d48d740a6192765daa24882:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZjhjODlkZjAyNzI0MjZlYWFkMWJjMjYxZGFmZGIxNGIyNTU2MGE2YTlkMjlkYTY1ZmI1MGJjYWE3YTZmMDFmNCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYTMwM2VjZGQ0YTRkMTBmMTljNzNmZDQyZmQxMjQzN2ZkMzM1NGE4MjY4MTYwNWRhNTI1NWE5N2EzOTA2OGRiYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZjViNjcxZDkxZjk1NWM2Y2VlYTY2NTFiYzkxMmZkZmYxNzZlMDcwMjZmMmE0Mjk1MTlmMWNiOGQ5NTFhZDIzNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMDhlOTQyMDJkM2I0YzE0YzJlYzgyMTQ5ZTY3MTY5NDIyZDJjMTI2ZGYyNjFhYmQwZTcyZDdjZmVmYjA5YmVlZSJ9"
+        },
+        {
+          "resource": "repo://libs/deepagents/deepagents/middleware/skills.py#L246-L282",
+          "version": "repo-lines-v1:sha256:ad23a59a112c4d529ce45cf678d33db0623b9c0be7f07ce4079bc396c1427eef:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFiNWRmNjhmOGNjYTdhMGQ4MjRhYzgyMGY0NWQyMTI5Nzg5Zjg3NTA4OWNhNDY4ZWFlOGY5Njg2ZDY5YTFjNzciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZkOWE5NzRkYjBhZTNjOWUxM2EzNGI4YzgxMDhjZGUwYzkzOGQ3NDRmNDE5Y2Y5NmM5NDhmZTcxMjNlYTc2YzMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjE2N2YwNjUxYTliZWZiYTMxMzJkN2Y1ZWMzNGRjYjBlMDYzZDU5NDI3NjUxYTRiODY4OGQ4Mzg1NDY2MTY3YWUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjEyY2RlOGRhNmViYmE5M2VjZDJlMTg5NTljZWQxYjIwZDljZDhlNWZmZTRhNTNkMzJhZjQ4ZTcxZDA0M2RlYTQifQ"
+        },
+        {
+          "resource": "repo://libs/deepagents/tests/unit_tests/middleware/test_skills_middleware.py#L1008-L1052",
+          "version": "repo-lines-v1:sha256:6c67c13c670a26cd2574dc0ca10e1c0b15c0f7bcdfe2cc2dfa8ace7d6639fb50:eyJzZWxlY3RlZExpbmVDb3VudCI6NDUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRjOGUzYWNlNWI1OWI2ZTU4NmZiYmQzOGJmYjZiNjkyN2U4NjU1OTIxY2I3YmM2YzQ0M2YxOWUxYWY3OTdlZGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI1NzU0OTgyNjI4NDIzYmE0NmQ4Yjg3NzQ4NjI4MmY4MjgyODA5YzBlZjQyOWRmNjljMDMxNGI0ZWQyYzM1ODAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5YTc2MDJjZjU2MjliODdkOTQ3OTBmOTg4YmMwZWZiMTZhNDMyMjlkNWY4ZGVkMmY5ZDgyZDE0Y2U4MjlhZWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU2ODBiMGYyOTI4YWMwZGJmM2RkNGEzMWQ1YzE2ZTkxOThhMjlhNjA4NmQzOWNmYjU3YzIwZjYwYmUzM2E2NWQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0941971d1f9c46e3b6d6257933a3334b",
+      "statement": "Skills metadata is loaded once per thread and cached in state; resetting `skills_metadata` to `None` requests a reload on the next run.",
+      "evidence": [
+        {
+          "resource": "repo://libs/deepagents/deepagents/middleware/skills.py#L1158-L1202",
+          "version": "repo-lines-v1:sha256:fb22d93753a643b5a8fdee11c64088274f8c3d94507be7dd33505cb03680c271:eyJzZWxlY3RlZExpbmVDb3VudCI6NDUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjkyODNmMGM2MjhmMDk1NzNlNTlhZWE0NzU1MGQzNjg2Njg5NTg2YWU1NjY4NjRhMDYzZWI5YjJjOTMxYzE5NDUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJkZmU2ZDIxMzgxMDIzNWExZDAyMmNkMmNkODNkMmJlZjNmMzRlYTM1MmRlZDZkMDg2YjgyYWE4YTI3ZTc5ZmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImMxZWNkZDNjZGJiMDdmM2NkZmM2MDgwMWYwYzU5MjVhMzEzOThmZTU0NGQxMDZiYTAyMGEyYjA2NTkwYzdkMmEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZhNzFiNWRhYTU1OGIzY2RjNDI1Nzk4YWNkZmRjNzc5MjlhNmEwZDI1ZmY2YjFmNTQ5NTUyZjgyOGUwMGI4NzYifQ"
+        },
+        {
+          "resource": "repo://libs/deepagents/deepagents/middleware/skills.py#L915-L923",
+          "version": "repo-lines-v1:sha256:f544dc97162ccede14156fb21d5c214834d181f039bf4b0cdbd08ae580c652da:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzU4OGQ5NTk2MDAyZjMwZjRmZjllNWMwNDViZjVmYjc4NWJhNGRmZWJiZWIxNjA2MDhiN2JiZDM1MTNlY2E1OCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZjY2NjU4M2E4YTU3NDRmOGRhZGU0NWMzZWUxYzcyZGU0OWE4YjNhNTAyZGJhMGI5ZmQ0OWU5NTQzNGE2NDZmNCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDAzM2NkNGI2YTM0ZGYzNjY3NjVjMjdhZmZiYThiZDFkNzkzMzU2MTc0OWUwMmMwNWJkMzA5ZTY3NDUzMmY3OCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiOTg4YTUwMGM1OTJlMzlmMDY2MGI0ODNjOTdjYjg0OWIxZTBmZDQ2NzkwYmRhZGJiNDdlZDkzNTg0NzIyZGVlNCJ9"
+        },
+        {
+          "resource": "repo://libs/deepagents/tests/unit_tests/middleware/test_skills_middleware.py#L1784-L1849",
+          "version": "repo-lines-v1:sha256:0ba75884f847ff6b402d048e5ab1262244c8524d58aed6217cf8711f5f6c3c10:eyJzZWxlY3RlZExpbmVDb3VudCI6NjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU4YmFlNTY4NjczMGIwMTgxNGUyYWM5ZGVmZDc2ZmZmMTg0ZGE5YjIxODM0MGU0NDdmYTQzZTNlZDBmMTdmZGMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjlkMjZmOGVhNTkwMjMxZTM5MDc2ZTYxM2QzYzYzODgxOTA1ZTJlZmFjMWEwMmQzMjJjNTE2YTQ1M2YzNGIxYmQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjgyODgwMjNmYWY0NjFjNWZlYWE2OGQ3NTczZGUyMjY4Mzg4M2I4OTVmZWQ4Njk2ODhiMGZiMTRjODVjM2E1ZjAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_5be61c4ab22c44c287f5963d7bfdf8a6",
+      "statement": "The SDK `make test` target runs the requested unit-test path with network sockets disabled while allowing Unix sockets.",
+      "evidence": [
+        {
+          "resource": "repo://libs/deepagents/Makefile#L13-L23",
+          "version": "repo-lines-v1:sha256:31d76ce316e8abad9aa8734ac252f87775a8108b6d7df25f792b57852bfe3ab1:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU5MjUxMjg5NzRmZWQwNDg1MGJmOTM4MjBiMDQwZDI4ZDdkZDRiMGMwODJkZTMyYjk1YjYzYjkzN2I1ZTk5MjgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIyOGU3YzAyNGQ4MTg2NDQxN2NjY2I0NjU4MmVkOWJhNzM5YWM2OWZkZjA2YTgwMDE1NWNjM2ZlZjkzNDQyNjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM2MzlkODY2MThjZTBiMmM2Y2YyYjA4NjlhMmI2YmQwMDkwYzFlNGRiNTA5Njk2Y2RmNzc1NWVmM2EwYjJhYjMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImU0M2E3OGIwMjQyZGQ5Njk2ODg1NmNlODU5ZjM0MTcwYWZkYTI3MjVlNWYyYjllYWJkNGE0MzE3ODI1YjEyYTAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_ee5ed48a9c2747cea8ae884b88d16205",
+      "statement": "Release-please owns normal updates to existing release-manifest baselines; maintainers should not edit them manually except when adding a newly managed package.",
+      "evidence": [
+        {
+          "resource": "repo://.github/RELEASING.md#L228-L247",
+          "version": "repo-lines-v1:sha256:526bd781259b43e7dccefb0b6de373ba2fdc8015aa4f44d6972c6e8903fe2dd2:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlY2NjY2QyZGVlMjJiNjhiNzM0MTEzODEyYmM0NGU5MGY5MjZkNjQ0YTRkZjRlM2UyMTRhMTM1ZDE1OWEzNzQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVkYzdlNzgyZjQyNTA5MjhhNDNlMWI3Mzc3MDhhYmNmN2QwM2ZkNzI4MDhlYjJhZTk5NTk5MTViZjg0YjM1YzgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA3OGJmZjczYjdkYmM5ZjEwZWEzOGFhMTU5OTNkZTRjMTNjMDE5MDYwNTU5MzhkZjc2NGU2YWZkZTJkNmMzNzQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFhM2ZkNTZiNjgyOTMzY2Q0M2U4MTc3OTQ4YTViNDNkNGE4ZWJkNWM0NmQ0MTAyY2E3ODgxZWM0YzNiNWQyZTkifQ"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.4.2",
-    "at": "2026-10-02T08:06:05.669Z"
+    "at": "2026-12-06T08:03:37.745Z"
   }
 }

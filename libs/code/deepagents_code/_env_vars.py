@@ -34,6 +34,15 @@ if TYPE_CHECKING:
 # Keep alphabetically sorted by constant name.
 # ---------------------------------------------------------------------------
 
+ASK_ABOUT_SELECTION = "DEEPAGENTS_CODE_ASK_ABOUT_SELECTION"
+"""Show "Ask about this" when conversation text is selected.
+
+Enabled by default; set to a falsy value (`0`, `false`, `no`, `off`) to hide
+it. Parsed by `classify_env_bool` (an unrecognized or empty value falls through
+to the config value rather than forcing the default). Also settable via
+`[ui].ask_about_selection` in config.toml. `/reload` applies a change.
+"""
+
 AUTO_CLASSIFIER_MODEL = "DEEPAGENTS_CODE_AUTO_CLASSIFIER_MODEL"
 """Model spec (`provider:model`) used by the Auto approval-mode classifier.
 
@@ -261,13 +270,20 @@ EXPERIMENTAL = "DEEPAGENTS_CODE_EXPERIMENTAL"
 Off by default; parsed by `is_env_truthy` (see there for the accepted truthy
 values). Marks experimental runs in UI/trace metadata. Behavior behind this
 flag may change or be removed without notice.
+
+Set only through the launching shell or global `~/.deepagents/.env`; a project
+`.env` cannot set it.
 """
 
 EXTENSIONS = "DEEPAGENTS_CODE_EXTENSIONS"
 """Enable loading installed-plugin and trusted-project Python extensions."""
 
 EXTENSIONS_TRUST = "DEEPAGENTS_CODE_EXTENSIONS_TRUST"
-"""Default project extension trust policy: `ask`, `always`, or `never`."""
+"""Default project extension trust policy: `ask`, `always`, or `never`.
+
+Set only through the launching shell or global `~/.deepagents/.env`; a project
+`.env` cannot set it.
+"""
 
 EXTERNAL_EVENT_SOCKET = "DEEPAGENTS_CODE_EXTERNAL_EVENT_SOCKET"
 """Enable the local Unix-socket external event listener.
@@ -280,7 +296,11 @@ EXTERNAL_EVENT_SOCKET_PATH = "DEEPAGENTS_CODE_EXTERNAL_EVENT_SOCKET_PATH"
 """Override the default Unix-socket path for the external event listener."""
 
 EXTRA_SKILLS_DIRS = "DEEPAGENTS_CODE_EXTRA_SKILLS_DIRS"
-"""Paths added to the skill containment allowlist, split with `os.pathsep`."""
+"""Paths added to the skill containment allowlist, split with `os.pathsep`.
+
+Set only through the launching shell or global `~/.deepagents/.env`; a project
+`.env` cannot set it.
+"""
 
 FORKED_SUBAGENTS = "DEEPAGENTS_CODE_FORKED_SUBAGENTS"
 """Whether dcode's built-in `general-purpose` subagent runs in fork mode.
@@ -289,6 +309,16 @@ On by default. Set to a falsy value to make the subagent receive only the delega
 task instead of inheriting the parent agent's conversation and state. Parsed by
 `is_env_truthy`; set this only through the launching shell or global
 `~/.deepagents/.env`, never a project `.env`.
+"""
+
+GIT_ATTRIBUTION = "DEEPAGENTS_CODE_GIT_ATTRIBUTION"
+"""Toggle git attribution of LangSmith traces (defaults to on).
+
+When enabled and tracing is active, dcode runs bounded, read-only `git`
+inspections around tools that can change a checkout, so traces record the
+repository and branch the agent actually worked on. Set to a falsy value (`0`,
+`false`, `no`, `off`, or empty) to skip these inspections entirely, for example
+in very large repositories. Also configurable as `[tracing].git_attribution`.
 """
 
 GOAL_AUTO_ACCEPT_CRITERIA = "DEEPAGENTS_CODE_GOAL_AUTO_ACCEPT_CRITERIA"
@@ -333,6 +363,9 @@ settable via `[history].retention_days` in config.toml (managed config takes
 precedence).
 """
 
+IDLE_COMPACTION_TOKENS = "DEEPAGENTS_CODE_IDLE_COMPACTION_TOKENS"
+"""Minimum context tokens for opt-in idle compaction; 0 disables it."""
+
 INVOKED_AS = "DEEPAGENTS_CODE_INVOKED_AS"
 """Internal sentinel carrying the command name the user launched with.
 
@@ -350,6 +383,14 @@ KITTY_KEYBOARD = "DEEPAGENTS_CODE_KITTY_KEYBOARD"
 LANGSMITH_PROJECT = "DEEPAGENTS_CODE_LANGSMITH_PROJECT"
 """Override LangSmith project name for agent traces."""
 
+LANGSMITH_PROJECT_URL = "DEEPAGENTS_CODE_LANGSMITH_PROJECT_URL"
+"""LangSmith URL of the project named by `DEEPAGENTS_CODE_LANGSMITH_PROJECT`.
+
+When set, thread links and `/trace` use this URL instead of looking the project
+up, so the API key does not need project read access. It is ignored when the
+active project is a different one.
+"""
+
 LANGSMITH_REDACT = "DEEPAGENTS_CODE_LANGSMITH_REDACT"
 """Toggle LangSmith secret redaction for agent traces (defaults to on)."""
 
@@ -364,6 +405,9 @@ single extra project, so any additional entries are dropped (with a warning).
 The value is comma-separated for forward-compatibility, not because multiple
 destinations are written today.
 """
+
+LANGSMITH_TRACING = "DEEPAGENTS_CODE_LANGSMITH_TRACING"
+"""App-specific tracing override; an explicit false value disables tracing."""
 
 LAUNCH_TERM_PROGRAM = "DEEPAGENTS_CODE_LAUNCH_TERM_PROGRAM"
 """Internal sentinel recording the `TERM_PROGRAM` present when `dcode` started.
@@ -388,6 +432,20 @@ LOG_LEVEL = "DEEPAGENTS_CODE_LOG_LEVEL"
 """Minimum level for `deepagents_code` runtime logging.
 
 Accepted values are DEBUG, INFO, WARNING, ERROR, and CRITICAL.
+"""
+
+MCP_STARTUP_TIMEOUT = "DEEPAGENTS_CODE_MCP_STARTUP_TIMEOUT"
+"""Seconds one MCP server may take to connect and list its tools.
+
+Counted per server from when it starts connecting. A per-server `startupTimeout`
+in the MCP config overrides it. Values outside 1-600 seconds are ignored in
+favor of the next config source. Also settable via `[mcp].startup_timeout` in
+config.toml.
+
+Interactive launches don't wait for discovery, so any value is honored there.
+Headless, sandbox and extension launches still wait up to 60 seconds for the
+agent, and a remote workspace bind waits up to 300 seconds, so longer limits
+only help interactive sessions.
 """
 
 MCP_TOOL_TIMEOUT = "DEEPAGENTS_CODE_MCP_TOOL_TIMEOUT"
@@ -456,11 +514,13 @@ flow. Parsed by `is_env_truthy`: accepts `1`, `true`, `yes`, `on` as enabled.
 """
 
 OPENAI_PROMPT_CACHE_KEY = "DEEPAGENTS_CODE_OPENAI_PROMPT_CACHE_KEY"
-"""Toggle injecting a per-thread OpenAI `prompt_cache_key` (defaults to on).
+"""Toggle injecting a per-install OpenAI `prompt_cache_key` (defaults to on).
 
-When enabled, OpenAI-provider model calls receive the active thread ID as a
-top-level `prompt_cache_key`, giving more reliable prompt-cache prefix routing
-across turns. It is attempted for every model whose provider resolves to
+When enabled, OpenAI-provider model calls receive a top-level `prompt_cache_key`
+of the form `dcode_v1:<install id>`, where the install ID is a random value
+persisted in the profile state directory. Every thread from the same install
+shares the key, so the common system-prompt prefix stays in one cache group
+across sessions. It is attempted for every model whose provider resolves to
 `openai` regardless of base URL (official API, the LangSmith gateway, and other
 OpenAI-compatible endpoints), because the field is optional and additive. Set to
 a falsy value (`0`, `false`, `no`, `off`) to opt out for endpoints that reject
@@ -482,6 +542,8 @@ PLUGIN_CACHE_DIR = "DEEPAGENTS_CODE_PLUGIN_CACHE_DIR"
 """Override the plugin install/marketplace cache root.
 
 When unset, plugins are stored under `DEFAULT_CONFIG_DIR / "plugins"`.
+Set only through the launching shell or global `~/.deepagents/.env`; a project
+`.env` cannot set it.
 """
 
 PRICES_AUTO_UPDATE = "DEEPAGENTS_CODE_PRICES_AUTO_UPDATE"
@@ -500,6 +562,9 @@ request. Also the escape hatch for hosts embedding this package that manage
 process, so an embedder that starts its own would otherwise race this one.
 """
 
+PROVIDER_TOOL_SEARCH = "DEEPAGENTS_CODE_PROVIDER_TOOL_SEARCH"
+"""Toggle native MCP tool discovery on verified endpoints (defaults to on)."""
+
 READ_PROJECT_DOTENV = "DEEPAGENTS_CODE_READ_PROJECT_DOTENV"
 """Toggle loading the *project* `.env` (the one found walking up from cwd).
 
@@ -514,7 +579,11 @@ repo file, so a project `.env` cannot disable itself.
 """
 
 RECENT_THREADS = "DEEPAGENTS_CODE_RECENT_THREADS"
-"""Maximum recent threads (default: `_constants.DEFAULT_THREAD_LIMIT`)."""
+"""Recent threads per batch (default: 100, `_constants.DEFAULT_THREAD_LIMIT`).
+
+The thread switcher loads this many at a time. It is also the default row
+limit for `threads list` (override with `-n`) and `@@` thread completion.
+"""
 
 RECURSION_LIMIT = "DEEPAGENTS_CODE_RECURSION_LIMIT"
 """Override the main agent's LangGraph `recursion_limit` (graph step budget).
@@ -557,7 +626,11 @@ SERVER_ENV_PREFIX = "DEEPAGENTS_CODE_SERVER_"
 """Environment variable prefix used to pass CLI config to the server subprocess."""
 
 SHELL_ALLOW_LIST = "DEEPAGENTS_CODE_SHELL_ALLOW_LIST"
-"""Comma-separated shell commands to allow (or 'recommended'/'all')."""
+"""Comma-separated shell commands to allow (or 'recommended'/'all').
+
+Set only through the launching shell or global `~/.deepagents/.env`; a project
+`.env` cannot set it.
+"""
 
 SHOW_HEADER = "DEEPAGENTS_CODE_SHOW_HEADER"
 """Show Textual's native header bar at the top of the TUI when enabled."""
@@ -583,11 +656,11 @@ across restarts.
 SHOW_REASONING = "DEEPAGENTS_CODE_SHOW_REASONING"
 """Show provider-visible reasoning in local TUI and headless output.
 
-Off by default; use `[ui].show_reasoning` in config.toml to persist it. Parsed
-by `classify_env_bool` (an unrecognized value falls through to the config value
+On by default in the TUI and off by default in headless (`-n`) mode. Set this
+or `[ui].show_reasoning` in config.toml to choose for both modes. Parsed by
+`classify_env_bool` (an unrecognized value falls through to the config value
 rather than forcing the default). A recognized value outranks the config value
-but loses to `--show-reasoning`, which is the only way to change the setting for
-a single run.
+but loses to `--show-reasoning`.
 """
 
 SHOW_SCROLLBAR = "DEEPAGENTS_CODE_SHOW_SCROLLBAR"
@@ -658,6 +731,17 @@ rather than forcing the default). A blank value — empty or whitespace-only —
 counts as `false` because the option declares `empty_env_is_false`, so it
 overrides `config.toml` instead of falling through. Also settable via
 `[ui].terminal_progress` in config.toml. `NO_TERMINAL_ESCAPE` suppresses the
+sequence regardless.
+"""
+
+TERMINAL_STATUS = "DEEPAGENTS_CODE_TERMINAL_STATUS"
+"""Report agent status to the terminal with `OSC 7501` (Program Status Protocol).
+
+Terminals and multiplexers that support the protocol (such as Herdr) show
+whether the agent is working, waiting on you, done, or failed. Enabled by
+default; set to a falsy value (`0`, `false`, `no`, `off`, or blank) to stop
+emitting the sequence. Parsed like `TERMINAL_PROGRESS`. Also settable via
+`[ui].terminal_status` in config.toml. `NO_TERMINAL_ESCAPE` suppresses the
 sequence regardless.
 """
 

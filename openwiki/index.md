@@ -4,7 +4,7 @@ okf_version: "0.2"
 
 # Files
 
-- [Repository Quickstart and Change Routing](quickstart.md) - Task-oriented map for locating the independently released Deep Agents packages, their current Code and Talon versions, and the focused architecture, operations, integration, workflow, concept, and test references. Start with the owner of observable behavior and validate its narrowest boundary.
+- [Repository Quickstart](quickstart.md) - Route a Deep Agents monorepo change to the package that owns it, its focused validation, and the correct compatibility, lockfile, and release handoff for SDK 0.7.45.
 
 # Directories
 

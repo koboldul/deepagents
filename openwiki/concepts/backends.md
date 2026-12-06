@@ -1,17 +1,18 @@
 ---
-type: architecture concept
-title: Backends and Execution Boundaries
-description: DeepAgents backends determine file storage, persistence scope, virtual-path routing, artifact placement, and whether filesystem middleware exposes command execution. FilesystemMiddleware initializes the state it needs from the selected backend topology and can persist binary payloads outside checkpoints.
-tags: [backends, capability-routing, filesystem, state, persistence, sandbox, routing, artifacts]
+type: backend architecture concept
+title: Backends, Virtual Filesystems, and Execution
+description: How DeepAgents backend contracts separate virtual file operations, graph state, durable stores, routing, and host shell execution. Covers persisted UTF-8 normalization, LocalShellBackend process cleanup, cross-platform output capture, and why virtual paths are not a security boundary.
+tags: [backends, virtual-filesystem, state, durable-storage, routing, sandbox, security, process-lifecycle]
+verified:
+  - by: openwiki/0.4.2
+    at: 2026-11-26T08:03:59.911Z
 sources:
+  - id: openwiki-source-6a9e782d8dda0eeaf00ce0d3
+    resource: repo://libs/deepagents/deepagents/backends/_posix_process.py
+  - id: openwiki-source-34e9cac87b7ccad2573a3565
+    resource: repo://libs/deepagents/deepagents/backends/_windows_process.py
   - id: openwiki-source-a1549ea98d425efea270be93
     resource: repo://libs/deepagents/deepagents/backends/composite.py
-  - id: openwiki-source-d70fe6f8bf81e2aa641a4950
-    resource: repo://libs/deepagents/deepagents/backends/context_hub.py
-  - id: openwiki-source-e483ff4cfd25918c8107d575
-    resource: repo://libs/deepagents/deepagents/backends/filesystem.py
-  - id: openwiki-source-78080f2f51de08303032f288
-    resource: repo://libs/deepagents/deepagents/backends/langsmith.py
   - id: openwiki-source-f84c83d6fab6028c94be90bc
     resource: repo://libs/deepagents/deepagents/backends/local_shell.py
   - id: openwiki-source-e3efb5f3e4a9e8517eb6d8f5
@@ -20,130 +21,189 @@ sources:
     resource: repo://libs/deepagents/deepagents/backends/state.py
   - id: openwiki-source-21e2b0401425a427d8cea9c1
     resource: repo://libs/deepagents/deepagents/backends/store.py
-  - id: openwiki-source-303a7196a0e1a36cc078621b
-    resource: repo://libs/deepagents/deepagents/middleware/_blob_offload.py
+  - id: openwiki-source-c972622237a22631e36f3625
+    resource: repo://libs/deepagents/deepagents/backends/utils.py
+  - id: openwiki-source-0fc0e47059e4d07e23e50be2
+    resource: repo://libs/deepagents/deepagents/graph.py
   - id: openwiki-source-fed4b84a38685f37e58018c5
     resource: repo://libs/deepagents/deepagents/middleware/filesystem.py
-  - id: openwiki-source-58bc0b41ad72708cee0fee6e
-    resource: repo://libs/deepagents/tests/unit_tests/middleware/test_blob_offload.py
-  - id: openwiki-source-f913f8fa643e6c2796621ca5
-    resource: repo://libs/deepagents/tests/unit_tests/middleware/test_filesystem_middleware_init.py
-  - id: openwiki-source-f445d59792df76394a37a768
-    resource: repo://libs/deepagents/tests/unit_tests/test_artifacts_root.py
-  - id: openwiki-source-7c1cff57fb2b25a4a7848547
-    resource: repo://libs/partners/daytona/langchain_daytona/sandbox.py
-  - id: openwiki-source-5e387cb8bab7ca8537e7d97c
-    resource: repo://libs/partners/modal/langchain_modal/sandbox.py
-  - id: openwiki-source-7f1708ee428f7c8fdfb29abd
-    resource: repo://libs/partners/runloop/langchain_runloop/sandbox.py
-  - id: openwiki-source-edb310aff3786a7a99593231
-    resource: repo://libs/partners/vercel/langchain_vercel_sandbox/sandbox.py
-  - id: openwiki-source-580d91c607e0a09e0659e565
-    resource: repo://libs/talon/deepagents_talon/sandbox.py
-verified:
-  - by: openwiki/0.4.2
-    at: 2026-10-01T08:06:30.386Z
-generated: { by: "openwiki/0.4.2", at: "2026-10-01T08:06:30.386Z" }
+  - id: openwiki-source-ab8bfe29057131f7fc94fb78
+    resource: repo://libs/deepagents/tests/unit_tests/backends/test_composite_backend.py
+  - id: openwiki-source-ff7e5dfd747aa11f43332e1b
+    resource: repo://libs/deepagents/tests/unit_tests/backends/test_file_format.py
+  - id: openwiki-source-1f666eed797336e343fc47c8
+    resource: repo://libs/deepagents/tests/unit_tests/backends/test_local_shell_backend.py
+  - id: openwiki-source-fe312e91906ecaaab36bf427
+    resource: repo://libs/deepagents/tests/unit_tests/backends/test_posix_process.py
+  - id: openwiki-source-fb022ddbcc554eaabedfa8cd
+    resource: repo://libs/deepagents/tests/unit_tests/backends/test_state_backend.py
+  - id: openwiki-source-e11958a6a68a079be57552fc
+    resource: repo://libs/deepagents/tests/unit_tests/backends/test_store_backend.py
+  - id: openwiki-source-d969accd0b5fc0acdd77cd6e
+    resource: repo://libs/deepagents/tests/unit_tests/backends/test_windows_process.py
+generated: { by: "openwiki/0.4.2", at: "2026-11-26T08:03:59.911Z" }
 ---
 
-# Backends and Execution Boundaries
+# Backends, Virtual Filesystems, and Execution
 
-A **backend** is the implementation boundary behind agent file operations. It selects where files live, how long they persist, how virtual paths are routed, where middleware artifacts are written, and whether a shell exists. It is not a model-visible tool or an authorization policy: [Filesystem middleware](/openwiki/concepts/tools-filesystem.md) registers and dispatches tools, while [permissions and HITL](/openwiki/concepts/permissions-hitl.md) are separate controls.
+A backend is the storage and execution boundary behind agent file tools. `BackendProtocol` makes file operations portable across graph state, stores, host filesystems, and remote sandboxes; it does **not** imply that every backend can execute a process. `SandboxBackendProtocol` is the additional capability required for `execute()`. Consequently, `StateBackend` and `StoreBackend` can read, write, search, glob, and transfer files without offering a shell. `create_deep_agent()` chooses `StateBackend()` when no backend is supplied.
 
-The important security rule is that **the backend's execution environment establishes the boundary, not model intent, a tool description, a virtual prefix, or a path allowlist**. A local shell remains a host shell even when its file API presents a virtual root. Select an isolated sandbox for untrusted execution.
+This is an important separation of concerns:
 
-## Contract and result semantics
+- **Backend routing** selects where a virtual path is stored.
+- **Persistence scope** is determined by the selected backend and its configuration.
+- **Permissions** are enforced by `FilesystemMiddleware` at the built-in tool layer, not by a direct backend call.
+- **Execution isolation** is supplied only by the chosen execution backend. A virtual path prefix is not a sandbox.
 
-`BackendProtocol` is the uniform, deliberately partial interface. Its file operations—`ls`, `read`, `grep`, `glob`, `write`, `edit`, optional `delete`, and batch upload/download—default to `NotImplementedError`, so a backend can implement only the operations it can provide. File operations are on this base protocol rather than the shell subtype: `StateBackend` and `StoreBackend` have no process to execute and search in Python.
+See [Filesystem tools](/openwiki/concepts/tools-filesystem.md) for agent-facing tools, [State persistence](/openwiki/concepts/state-persistence.md) for checkpoint and store lifecycle, [permissions and HITL](/openwiki/concepts/permissions-hitl.md) for tool approval, and [security operations](/openwiki/operations/security.md) for deployment guidance.
 
-This is not a promise that tools can fall back to raw shell commands. The backend search contract is literal (not regex), produces structured `GrepResult` and `GlobResult`, honors `max_count`, and preserves filesystem permission behavior. `GlobResult.truncation_reason` distinguishes a recoverable search budget from unreadable paths or transport clipping. Shared glob matching applies relative to the search root: a pattern without `/` matches a basename at any depth; a leading `/` anchors it to the root; dot names require a dot-prefixed pattern. Invalid traversal in glob patterns is returned as an error rather than executed.
+## The capability contract
 
-Operations report ordinary failures through typed result dataclasses such as `ReadResult`, `WriteResult`, `EditResult`, `DeleteResult`, `LsResult`, `GrepResult`, and `GlobResult`, rather than raising. Batch transfer returns one `FileUploadResponse` or `FileDownloadResponse` per input in input order, allowing partial success and standardized errors.
+`BackendProtocol` uses structured result objects rather than requiring callers to parse command output. The common surface includes `ls`, windowed `read`, literal `grep`, `glob`, `write`, exact-string `edit`, `delete`, and upload/download batches. Results carry either data or an error; transfer responses are per input so a batch can partially succeed. The base protocol supplies asynchronous fallbacks, while implementations may provide native async I/O.
 
-### Reads, edits, and asynchronous calls
+`ReadResult` also records pagination metadata. A valid returned text window has paired `start_line` and `end_line`; when supplied, `next_offset` is the line immediately after that window. Backends must tolerate a negative offset and non-positive limit rather than throwing. In the shared Python slicer, a zero limit returns `no_lines_requested=True`, distinguishing an uninspected window from an empty file.
 
-Backends return raw file content; middleware adds model-facing line-number gutters. `ReadResult` enforces coherent pagination at construction: its shown line window is co-present and forward, `total_lines` covers the window, and `next_offset` is exactly the first unshown line. A non-positive text limit produces an empty window; binary reads are not line-paginated. Exact edit requires a unique old string unless `replace_all=True`.
+Search semantics are backend-level rather than shell semantics: `grep` searches a literal substring (not a regular expression) and `max_count` is a total match cap. Glob patterns without `/` match a basename at any depth; slash-containing patterns are relative to the requested root, and a leading `/` anchors to that root. Backends report a refused glob such as one containing `..` as a structured error.
 
-Every synchronous protocol method has an async counterpart. Default async methods use `asyncio.to_thread`; `agrep` additionally uses a bounded outer wait, conditionally forwards `max_count` for compatibility, and trims afterward when necessary. That timeout bounds the caller's wait, not an already-running worker. `delete` is optional, so callers use `_supports_delete` rather than calling the base method to probe support.
+## File data and legacy compatibility
 
-## Capability decision and routing path
+The current `FileData` form is a string plus an encoding and optional timestamps:
 
-`SandboxBackendProtocol` adds `id`, `execute()`, and `aexecute()` to the file contract. Middleware's `supports_execution()` uses this marker—checking a composite's default backend—to decide whether `execute` is exposed.
+```python
+{
+    "content": str,
+    "encoding": "utf-8" | "base64",
+    "created_at": "...",  # optional
+    "modified_at": "...",  # optional
+}
+```
+
+Text uses UTF-8. Before persisting a `utf-8` value, the shared file-data constructors make the Python string UTF-8 encodable: a valid UTF-16 surrogate pair represented as two code points is rejoined, while each lone surrogate becomes U+FFFD. This matches the behavior of writing a JavaScript string and prevents later listing, reading, or downloading from failing on invalid Unicode. Base64 content is not changed by this normalization. Binary data is represented by base64 text with `encoding: "base64"`, enabling upload/download to round-trip bytes while text edit rejects binary files. File sizes in the state and store implementations are calculated from UTF-8 bytes of normalized content.
+
+Older state or store records may use `content: list[str]`. The compatibility conversion joins the strings with `"\n"` (and maps an empty list to `""`). Reads, listing size calculation, searches, globs, and downloads can use that normalized view without rewriting the persisted legacy record. Values other than a string or a list consisting solely of strings raise `TypeError`; malformed persisted data is not silently treated as text.
 
 ```mermaid
 flowchart TD
-    Start["Filesystem middleware receives backend"]
-    FilePath["File tool path"]
-    Route{"Matching route prefix"}
-    Routed["Strip prefix and call routed backend"]
-    Fallback["Call default backend"]
-    Restore["Restore virtual prefix in result"]
-    Execute["execute tool request"]
-    Shell["Call default shell"]
-    Boundary["Backend environment is boundary"]
-    Start --> FilePath
-    FilePath --> Route
-    Route -->|yes| Routed --> Restore
-    Route -->|no| Fallback
-    Start --> Execute --> Shell --> Boundary
+    Stored["Stored file content"] --> Type{"String or legacy string list"}
+    Type -->|"String"| View["Use content"]
+    Type -->|"Legacy list"| Join["Join lines for operation"]
+    Join --> Observe["Read, list, search, glob, download"]
+    Observe --> Keep["Leave stored legacy value unchanged"]
+    View --> Change["Write or successful edit"]
+    Join --> Change
+    Change --> Current["Persist current string representation"]
 ```
 
-This shows that file-path routing and execution are distinct: file operations can be mounted; shell execution always goes to the default execution-capable backend. The selected local or remote environment—not the requested path—sets the execution boundary.
+This is a lazy migration path: observation is non-mutating, but a successful content mutation writes the current representation.
 
-## Storage, lifecycle, and initialization
+A write creates or replaces string content, normalizes it to UTF-8-encodable text, and records `utf-8`. A successful text edit applies the same normalization. An update retains an existing `created_at` when available and refreshes `modified_at`; an edit retains its existing encoding unless the file is rewritten as text. Failed edits do not persist a converted legacy value.
 
-| Backend | Storage scope | Shell capability |
+## State and store are different persistence scopes
+
+| Backend | Owner and scope | Lifecycle and operational constraint |
 | --- | --- | --- |
-| `StateBackend` | LangGraph `files` state, within one thread | No |
-| `StoreBackend` | Namespaced LangGraph `BaseStore`, across threads | No |
-| `FilesystemBackend` | Local disk beneath a configured root in virtual mode | No |
-| `LocalShellBackend` | Local disk and host process environment | Yes—unrestricted host shell |
-| `LangSmithSandbox` | Isolated LangSmith sandbox filesystem | Yes |
-| `ContextHubBackend` | Remote LangSmith Hub agent repository with commits | No |
-| `CompositeBackend` | Default plus mounted backend routes | Only when its default has it |
+| `StateBackend` | The current graph's `files` state channel | Graph/thread-local state; checkpoint configuration controls survival between invocations. |
+| `StoreBackend` | A LangGraph `BaseStore` namespace selected by a caller factory | Cross-thread persistence within that namespace; durability is that of the supplied store. |
 
-### State and durable stores
+### `StateBackend`: graph-local files
 
-`FilesystemMiddleware()` defaults to `StateBackend()`, and accepts initialized backend instances rather than callable factories (removed in deepagents 0.7). During initialization it recursively inspects the default and all composite routes. If any branch is a `StateBackend`, it selects a schema containing the `files` channel; a topology with no state-backed branch uses the base schema. Thus a state route remains usable even when the composite default is persistent storage. See [State and persistence](/openwiki/concepts/state-persistence.md).
+`StateBackend` may only operate in a LangGraph graph context. It reads `files` through `CONFIG_KEY_READ` with `fresh=True`, which applies pending channel writes before the read. It sends partial updates through `CONFIG_KEY_SEND`; the channel's dictionary merge preserves unrelated keys, and subsequent reads in the same superstep see the queued changes before the node boundary commits them. A delete queues `None` for the exact path and every descendant under `path + "/"`.
 
-`StateBackend` stores files in LangGraph agent state under `files` through Pregel `CONFIG_KEY_READ` and `CONFIG_KEY_SEND`. Its `fresh=True` read gives read-your-writes behavior within a superstep; queued updates commit at the node boundary. State is checkpointed within a conversation thread, not shared across threads, and using it outside graph execution raises `RuntimeError`.
+There is deliberately no private in-memory fallback outside a graph: missing execution configuration produces an actionable `RuntimeError`. Seed files by passing `files` in invocation state. Use this backend for files whose natural lifetime is the agent thread, not for shared durable records.
 
-`StoreBackend` is the cross-thread option. A caller-supplied `NamespaceFactory` scopes its `BaseStore` data; namespace components are validated against a safe character set so wildcard/glob syntax cannot broaden lookup scope. It uses the explicitly supplied store or resolves one through `get_store()` at call time.
+### `StoreBackend`: durable namespace-scoped files
 
-`ContextHubBackend` persists remote Hub repository content. It maintains a cached tree and overlays pending and in-flight accepted mutations so reads see local changes. A worker batches mutations briefly, each mutator waits for its commit outcome, and a Hub conflict refreshes the tree and rematerializes write, edit, or delete intents before retrying. It has no shell.
+`StoreBackend(namespace=..., store=...)` uses an explicitly supplied `BaseStore`, or resolves a graph store at call time. Without either, it raises an actionable `RuntimeError`. The namespace factory receives the active `Runtime`; with an explicit store, a factory that ignores its argument can also run outside graph execution. A runtime-dependent factory outside a graph fails clearly instead of attempting to dereference an absent runtime.
 
-### Local filesystem versus a real sandbox
+The namespace is a store scope, not a filesystem path. It must be a nonempty tuple of nonempty string components drawn from alphanumerics plus `-`, `_`, `.`, `@`, `+`, `:`, and `~`; wildcard-like and path-like characters are rejected before lookup. This prevents wildcard injection into store lookup, but application identity and authorization must still decide which namespace a caller may use.
 
-`FilesystemBackend(root_dir, virtual_mode=True)` maps virtual paths under `root_dir`, blocks traversal, and verifies resolved containment. It is a virtual-path guardrail, **not** process isolation. With `virtual_mode=False`, absolute paths bypass `root_dir` and relative traversal can escape it; use that mode only in trusted local workflows.
+Store listing, search, globbing, and recursive deletion page through matching store items and perform virtual-path filtering locally. Recursive deletion removes the exact key plus descendants, treating wildcard-looking keys literally. Its asynchronous operations use native store methods such as `aget`, `aput`, `abatch`, and `asearch`.
 
-`LocalShellBackend` adds `SandboxBackendProtocol` to the filesystem backend, but runs commands on the host with the user's permissions. `virtual_mode` restricts only file operations and never `execute()`. Its default timeout is 120 seconds. Do not rely on virtual paths or middleware permissions to contain this backend.
+## `CompositeBackend`: one virtual tree, multiple owners
 
-`BaseSandbox` is the extension point for a real execution environment. `LangSmithSandbox` is a `BaseSandbox` implementation over an isolated LangSmith sandbox. Partner packages provide the same adapter shape for Daytona, Modal, Runloop, and Vercel sandboxes; see [sandbox partners](/openwiki/integrations/sandbox-partners.md) for setup and provider-specific behavior.
+`CompositeBackend` presents a default backend plus route-prefix backends as one virtual tree. It chooses the longest matching route. A path equal to a route root such as `/memories` maps to `/` inside that route; a descendant has the prefix stripped; an unmatched path stays with `default`.
 
-## Composite mounts and artifact placement
+```mermaid
+flowchart TD
+    Request["File operation and virtual path"] --> Match{"Longest matching route"}
+    Match -->|"Matched"| Strip["Strip route prefix"]
+    Strip --> Target["Call routed backend"]
+    Target --> Restore["Restore composite path in result"]
+    Match -->|"No match"| Default["Call default backend"]
+    Command["Execute command"] --> Exec["Call default backend only"]
+```
 
-`CompositeBackend` routes paths using prefixes pre-sorted longest-first. A matched prefix is stripped before delegation (the route root becomes `/`); unmatched paths go to `default`; returned paths are re-prefixed. `ls('/')` combines the default listing with synthetic route directories. Batch uploads/downloads group inputs by backend, then restore virtual paths and input order.
+The diagram shows path routing, not a security or execution boundary.
 
-Root searches aggregate the default then routes. They surface the first backend error rather than pretending partial success and OR truncation; glob merging keeps `unreadable` ahead of a simultaneous `budget` reason. Root-wide composite `grep` treats `max_count` as a global cap, passes each route the remaining budget, and conservatively marks results truncated once later routes are skipped. A root-anchored glob skips routes unless its pattern explicitly targets their prefix.
+For `ls`, the composite lists only a matched route; at `/`, it combines the default listing with synthetic directories for each route. Routed listings, grep matches, glob matches, mutation results, and transfer responses are remapped back to composite paths. A routed backend lacking `delete` yields a `DeleteResult` error rather than leaking `NotImplementedError`.
 
-`execute` is intentionally not path-routable: it delegates only to `default` and raises `NotImplementedError` if that backend is not a `SandboxBackendProtocol`. A composite may pair a sandbox default with a `StoreBackend` mounted at `/memories/`; that does not make `/memories/` shell-visible. Only when the default is `LocalShellBackend` and a route is `FilesystemBackend` can middleware provide a virtual-to-host mapping. Store routes, and local routes paired with a remote sandbox default, must be accessed through file tools.
+Uploads and downloads are grouped by selected backend, one batch is sent per group, and results are restored to original input order and paths. This preserves per-file partial failures without requiring every backend to receive one transfer at a time.
 
-A `CompositeBackend` also owns the optional `artifacts_root`, defaulting to `/`. `FilesystemMiddleware` normalizes that root and places its large tool-result files, conversation-history files, and binary blobs beneath it. A non-composite backend uses `/`; choose an artifact root that routes to the intended durable or sandbox storage rather than assuming artifacts follow the default backend by policy.
+A root (`/` or `None`) grep searches default and routes. `max_count` is global: the composite forwards only the remaining budget and conservatively marks the result truncated if it skips unvisited routes after the budget is reached. Root glob merges default and routes. A leading `/` anchors a glob to the composite root, so routes are skipped unless the pattern explicitly names their prefix; a named route pattern is rewritten relative to that backend. Merge operations surface the first backend error instead of reporting a misleading partial success.
 
-### Binary payload persistence
+### Routing never routes a command
 
-Set `offload_binary_content=True` to keep binary `read_file` blocks and inline human-message media out of checkpoint history. Middleware writes decoded payloads via batch upload to `<artifacts_root>/blobs/<sha256>`, replaces each successful inline base64 value with a `deepagents_blob` digest reference, and rehydrates references before model calls. The per-run base64 cache is private and untracked, while persisted blobs allow a resumed thread to reload content.
+`execute()` is intentionally different: it delegates only to `default` when that backend implements `SandboxBackendProtocol`, otherwise it raises `NotImplementedError`. A route mounted from `StoreBackend` is accessible through file operations, not through a shell. A composite is therefore a storage composition mechanism, not access control or containment.
 
-This is best-effort rather than a data-loss transformation: upload failures leave a payload inline. On hydration, the middleware accepts only a 64-hex reference whose downloaded bytes hash to that digest. A missing, malformed, unreadable, or tampered blob is replaced with a text notice instead of being supplied to the model. Offloading is disabled with a warning if the resolved `blobs/` route is a `StateBackend`, because that would retain bytes in checkpointed state and defeat the purpose.
+A typical mixed-lifetime layout is:
 
-## Tool surface, permissions, and operations
+```python
+CompositeBackend(
+    default=StateBackend(),
+    routes={"/memories/": StoreBackend(namespace=lambda _rt: ("filesystem", "alice"))},
+)
+```
 
-The `tools` allowlist controls model visibility independently of backend capability: an explicit list must contain `read_file`, and listing `execute` or `delete` is a no-op if the backend does not support it. Middleware can also evict oversized textual tool or human-message content into backend storage, so the selected artifact route determines where those artifacts live.
+This makes `/memories/` durable in the selected store namespace while other paths remain graph-local. It does not grant a user access to that namespace.
 
-Permissions are enforced in middleware tool implementations, not as a general `BackendProtocol` authorization system. Since a command can evade path-level checks, middleware rejects tool-level permissions for execution-capable backends unless every permission path is scoped to composite routes. Configure HITL separately, and select isolation rather than assuming a permission rule contains a host shell.
+## Local shell execution is host execution
 
-Use `StateBackend` for thread-local scratch files, `StoreBackend` for namespace-scoped durable memory, `FilesystemBackend` for trusted local files without shell access, and `LocalShellBackend` only for trusted development or controlled CI. Use an isolated `BaseSandbox` implementation for command execution, `ContextHubBackend` for versioned Hub content, and `CompositeBackend` when these scopes must coexist—choosing its default deliberately because it determines shell capability and its artifact root deliberately because it determines persistence location.
+`LocalShellBackend` combines `FilesystemBackend` with `SandboxBackendProtocol`, but it is explicitly **not** a sandbox. `execute()` starts `subprocess.Popen(..., shell=True)` directly on the host with the process user's permissions and `root_dir` as its working directory. Commands can access accessible host paths, make network connections, modify files and configuration, and spawn processes. Backend operations are not reversible.
 
-Talon illustrates this boundary: when configured, it creates a `CompositeBackend` with the provider sandbox as default and host `skills/` and `memory/` as local routes. Commands therefore run in the sandbox while only those mounted directories are host-backed; startup failure raises `SandboxStartupError` rather than falling back to host execution. An attached sandbox is retained on shutdown, while an owned sandbox is closed.
+> **Danger:** Do not expose `LocalShellBackend` to untrusted users, production services, or multi-tenant workloads. Use a genuinely isolated sandbox backend for service-side execution, and apply tool permissions and human approval as defense in depth. See [sandbox partners](/openwiki/integrations/sandbox-partners.md).
 
-Focused tests verify middleware schema selection for default, direct, and nested state backends; artifact-root normalization and paths; binary offload, upload failure, and tamper rejection; and sandbox file operations through a local subprocess test double. These tests are useful safeguards when changing routing or persistence behavior.
+`virtual_mode=True` makes *filesystem-tool* paths relative to `root_dir` and rejects traversal such as `..` and `~`. It does not constrain shell syntax or shell paths: `execute("cat /etc/passwd")` is still governed only by host permissions. Likewise, placing a local shell backend inside a composite changes which backend receives file paths but cannot confine commands beyond the rule that the composite executes on its default.
+
+### Execution lifecycle, timeout, and cancellation
+
+The default command timeout is 120 seconds and must be positive; a positive per-command value overrides it. An empty command produces an error response. The backend starts the shell with stdout and stderr pipes, `stdin=DEVNULL`, text decoding with replacement, the configured environment, and `cwd=root_dir`. By default that environment is empty apart from supplied `env`; `inherit_env=True` copies the parent environment and overlays `env`. On POSIX it also starts a new session, making the shell its process-group leader.
+
+```mermaid
+flowchart TD
+    Start["execute or aexecute"] --> Spawn["Start host shell with pipes"]
+    Spawn --> Capture["Incrementally capture stdout and stderr"]
+    Capture --> Done{"Pipes EOF and shell exited"}
+    Done -->|"Yes"| Response["Format output and return response"]
+    Done -->|"No"| Trigger{"Timeout, interruption, or cancellation"}
+    Trigger -->|"Timeout"| Terminate["Terminate shell or POSIX process group"]
+    Trigger -->|"Cancellation"| Signal["Signal worker cancellation"]
+    Signal --> Terminate
+    Trigger -->|"Interruption"| Terminate
+    Terminate --> Drain["Drain POSIX pipes within cleanup deadline"]
+    Drain --> Reap["Reap direct shell and close pipes"]
+    Reap --> Outcome{"Cleanup completed"}
+    Outcome -->|"Timeout"| Timed["Return 124 with partial output"]
+    Outcome -->|"Cancellation"| Cancelled["Raise cancellation after cleanup grace"]
+    Outcome -->|"No"| Warn["Warn process may still run"]
+    Warn --> Timed
+```
+
+This control flow shows the LocalShellBackend host-process lifecycle. A normal response waits for both pipe EOF and the direct shell to exit; cleanup handles timeout, interruption, and async cancellation.
+
+Output collection is incremental rather than a one-shot `communicate()`. The POSIX reader uses `selectors` to take bounded chunks from both pipes and keeps bytes across cancellation polling attempts, decoding only once complete. The Windows reader polls available named-pipe bytes without reader threads and incrementally decodes each stream. Both require EOF on both pipes *and* direct-shell exit before successful completion, so output from descendants that inherited a pipe is retained rather than silently discarded. This can also mean a shell that has exited does not complete until an inherited writer closes or the command reaches its timeout.
+
+On timeout, the implementation preserves output captured before cleanup, combines it with stderr lines prefixed `[stderr]`, and returns exit code `124`. It applies the configured UTF-8 byte limit only when formatting the combined response, avoiding partial Unicode code points. A nonzero normal exit gets exit-code information appended. If termination or reaping fails, the timeout response warns that the command may still be running and that retrying can create a second copy.
+
+The cleanup boundary is platform-specific. On POSIX, timeout, `KeyboardInterrupt`, and supported async cancellation kill the new process group with `SIGKILL` (falling back to the direct shell if group termination fails), drain output, reap the shell, and close pipes under one cleanup deadline. A descendant that creates its own session or process group escapes that group; `nohup` alone does not. On Windows, cleanup kills and reaps only the direct shell, then closes pipes; descendants can survive and inherited output handles can hold the pipes open. Therefore a timeout response explicitly notes that processes started by the shell may still run even when cleanup of the shell succeeded.
+
+`aexecute()` delegates the built-in implementation to a thread so synchronous process I/O does not block the event loop. It uses a cancellation event and a start handshake so cancellation that wins before execution prevents the worker from launching the command. After cancellation it waits up to a one-second cleanup grace period, including through repeated cancellations. If cleanup exceeds that period, it retains the worker in a background set until it finishes and logs only the failure type, then re-raises cancellation. This bound is for the awaiter's cancellation path, not for interpreter or executor shutdown; overriding `execute()` takes the generic async delegation path and does not receive this built-in cancellation cleanup.
+
+These timeout, output, environment, and cancellation controls are reliability features, not isolation guarantees.
+
+## Focused regression coverage
+
+The backend tests cover the compatibility boundary from both state and store: legacy list reads without mutation, failed malformed values, successful write/edit migration, timestamps, binary transfer round trips, and edit refusal for binary data. State tests also verify that a lone surrogate is persisted and downloaded as U+FFFD, while a split valid surrogate pair becomes its Unicode character before UTF-8 byte-size calculations. State tests additionally cover graph-context behavior; store tests cover namespace validation, paging, recursive literal-key deletion, and native async paths.
+
+Composite tests cover longest-prefix and route-root handling, remapped result paths, root listings, grouped transfers and response order, global grep budgets, anchored glob semantics, merge truncation, error propagation, and default-only execution.
+
+Local-shell tests cover working-directory sharing, environment construction, virtual filesystem paths versus unrestricted shell paths, output byte truncation, undecodable bytes, timeout partial-output responses, and warnings for incomplete cleanup. POSIX integration checks that timeout stops a background descendant in the command group, including after the shell has exited, while cleanup unit tests protect the shared drain-and-reap deadline. Reader tests verify output and newline preservation across polling timeouts, do not copy accumulated POSIX output into transient timeout exceptions, wait for process exit even after pipes close, and retain output from pipe-owning descendants. Windows tests additionally cover its pipe EOF error codes, incremental multibyte decoding, and prompt cleanup when an inherited writer keeps a pipe open. These tests establish observable lifecycle behavior; they do not make host shell execution safe.

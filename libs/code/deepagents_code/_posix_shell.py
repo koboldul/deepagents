@@ -97,7 +97,10 @@ try:
                 cleanup_requested = False
                 break
             if selector.select(poll_interval):
-                cleanup_requested = os.read(control_fd, 1) != b"C"
+                action = os.read(control_fd, 1)
+                cleanup_requested = action != b"C"
+                if action == b"G":
+                    term_timeout = float(os.read(control_fd, 64))
                 break
 finally:
     os.close(control_fd)
@@ -166,7 +169,7 @@ async def _reap_process(
     """Bound waiting for one subprocess, killing only that subprocess."""
     try:
         await asyncio.wait_for(process.wait(), timeout=wait_seconds)
-    except (OSError, ProcessLookupError, TimeoutError):
+    except OSError, ProcessLookupError, TimeoutError:
         if process.returncode is None:
             with suppress(OSError, ProcessLookupError):
                 process.kill()
@@ -197,7 +200,7 @@ def _reap_sync_watchdog(
     forced = False
     try:
         process.wait(timeout=wait_seconds)
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         if process.poll() is None:
             forced = True
             with suppress(OSError, ProcessLookupError):
@@ -304,6 +307,7 @@ class _SyncPosixOwnerGuard:
         self,
         *,
         reap: Callable[[], object] | None = None,
+        grace: float | None = None,
     ) -> bool:
         """Ask the still-owned watchdog to terminate its process group.
 
@@ -311,17 +315,25 @@ class _SyncPosixOwnerGuard:
             reap: Optional callback polled while the watchdog runs. Server
                 teardown uses this to reap the process-group leader so its
                 zombie does not force an unnecessary SIGKILL escalation.
+            grace: Override the watchdog's grace period for this shutdown.
 
         Returns:
             Whether the live watchdog accepted and completed the action.
         """
-        return self._finish(b"T", reap=reap)
+        if grace is None:
+            return self._finish(b"T", reap=reap)
+        return self._finish(
+            b"G" + str(grace).encode("ascii"),
+            reap=reap,
+            wait_timeout=grace + _POSIX_WATCHDOG_EXIT_TIMEOUT,
+        )
 
     def _finish(
         self,
         action: bytes,
         *,
         reap: Callable[[], object] | None = None,
+        wait_timeout: float | None = None,
     ) -> bool:
         """Send one idempotent action and await the specific watchdog.
 
@@ -347,7 +359,8 @@ class _SyncPosixOwnerGuard:
         if watchdog is None:
             return False
 
-        deadline = time.monotonic() + self._wait_timeout
+        timeout = self._wait_timeout if wait_timeout is None else wait_timeout
+        deadline = time.monotonic() + timeout
         while watchdog.poll() is None:
             if reap is not None:
                 with suppress(OSError, ProcessLookupError):

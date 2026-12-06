@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+import shlex
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from io import StringIO
-from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
 import pytest
 from rich.console import Console
@@ -60,6 +62,7 @@ def _write_receipt(
     )
 
 
+@pytest.mark.usefixtures("posix_host")
 class TestUninstallExtraCommand:
     """Receipt-aware command generation removes only selected extras."""
 
@@ -77,7 +80,8 @@ class TestUninstallExtraCommand:
         command = uninstall_extra_command("ollama")
 
         assert command == (
-            "uv tool install --reinstall -U --python '/opt/Python 3.13/bin/python' "
+            "uv --no-config tool install --reinstall -U "
+            "--python '/opt/Python 3.13/bin/python' "
             f"'deepagents-code[nvidia]=={__version__}' --with langchain-custom"
         )
 
@@ -88,7 +92,7 @@ class TestUninstallExtraCommand:
         monkeypatch.setattr(sys, "prefix", str(tmp_path))
 
         assert uninstall_extra_command("ollama") == (
-            f"uv tool install --reinstall -U deepagents-code=={__version__}"
+            f"uv --no-config tool install --reinstall -U deepagents-code=={__version__}"
         )
 
     @pytest.mark.parametrize(
@@ -127,7 +131,7 @@ class TestUninstallExtraCommand:
         monkeypatch.setattr(sys, "prefix", str(tmp_path))
 
         assert uninstall_extra_command("ollama", version="1.2.0rc1") == (
-            "uv tool install --reinstall -U "
+            "uv --no-config tool install --reinstall -U "
             "deepagents-code==1.2.0rc1 --prerelease allow"
         )
 
@@ -305,6 +309,7 @@ class TestUninstallExtraCommand:
             uninstall_extra_command("ollama")
 
 
+@pytest.mark.usefixtures("posix_host")
 class TestPerformUninstallExtra:
     """The performer refuses unsafe/no-op paths before spawning uv."""
 
@@ -345,18 +350,25 @@ class TestPerformUninstallExtra:
         assert message in outcome.output
         run.assert_not_awaited()
 
-    async def test_absent_extra_is_noop_without_uv(self) -> None:
+    async def test_absent_extra_is_noop_without_uv(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """An already-completed removal does not require an executable."""
+        _write_receipt(tmp_path, ("nvidia",))
+        monkeypatch.setattr(sys, "prefix", str(tmp_path))
+        monkeypatch.setenv("PATH", "")
         with (
             patch("deepagents_code.config._is_editable_install", return_value=False),
             patch(
                 "deepagents_code.update_check.detect_install_method", return_value="uv"
             ),
-            patch("deepagents_code.update_check.shutil.which", return_value=None),
             patch(
-                "deepagents_code.update_check.uninstall_extra_command",
-                side_effect=ExtraNotInstalledError("Extra 'ollama' is not installed."),
+                "deepagents_code.update_check.read_installed_distribution_version",
+                return_value="9.8.7",
             ),
+            patch(
+                "deepagents_code.update_check._resolve_trusted_path_executable"
+            ) as resolve,
             patch(
                 "deepagents_code.update_check._run_install_subprocess",
                 new_callable=AsyncMock,
@@ -366,24 +378,25 @@ class TestPerformUninstallExtra:
         assert outcome.success is False
         assert "not installed" in outcome.output
         assert outcome.extra_was_absent is True
+        resolve.assert_not_called()
         run.assert_not_awaited()
 
-    async def test_selected_extra_requires_uv_before_spawning(self) -> None:
+    async def test_selected_extra_requires_uv_before_spawning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A removal that needs a rebuild still fails cleanly without uv."""
+        _write_receipt(tmp_path, ("ollama",))
+        monkeypatch.setattr(sys, "prefix", str(tmp_path))
+        monkeypatch.setenv("PATH", "")
         run = AsyncMock()
         with (
             patch("deepagents_code.config._is_editable_install", return_value=False),
             patch(
                 "deepagents_code.update_check.detect_install_method", return_value="uv"
             ),
-            patch("deepagents_code.update_check.shutil.which", return_value=None),
             patch(
                 "deepagents_code.update_check.read_installed_distribution_version",
                 return_value="9.8.7",
-            ),
-            patch(
-                "deepagents_code.update_check.uninstall_extra_command",
-                return_value="uv tool install safe-command",
             ),
             patch("deepagents_code.update_check._run_install_subprocess", run),
         ):
@@ -394,32 +407,85 @@ class TestPerformUninstallExtra:
         assert outcome.extra_was_absent is False
         run.assert_not_awaited()
 
-    async def test_cancellation_returns_the_locked_recovery_command(self) -> None:
-        run = AsyncMock(side_effect=asyncio.CancelledError)
+    async def test_cancellation_returns_the_locked_recovery_command(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_receipt(
+            tmp_path,
+            ("ollama", "nvidia"),
+            python="3.13",
+            with_packages=("langchain-custom",),
+        )
+        monkeypatch.setattr(sys, "prefix", str(tmp_path))
+        project = tmp_path / "project"
+        project_bin = project / "bin"
+        trusted_bin = tmp_path / "trusted-bin"
+        project_bin.mkdir(parents=True)
+        project.joinpath(".git").mkdir()
+        trusted_bin.mkdir()
+        executable_name = "uv.EXE" if os.name == "nt" else "uv"
+        for directory in (project_bin, trusted_bin):
+            executable = directory / executable_name
+            executable.touch(mode=0o755)
+            executable.chmod(0o755)
+        monkeypatch.chdir(project)
+        monkeypatch.setenv(
+            "PATH", os.pathsep.join(map(str, (project_bin, trusted_bin)))
+        )
+        holding_lock = False
+
+        @contextmanager
+        def lock() -> Iterator[bool]:
+            nonlocal holding_lock
+            holding_lock = True
+            try:
+                yield True
+            finally:
+                holding_lock = False
+
+        def cancel(*_args: object, **_kwargs: object) -> tuple[bool, str]:
+            assert holding_lock
+            raise asyncio.CancelledError
+
+        run = AsyncMock(side_effect=cancel)
         with (
             patch("deepagents_code.config._is_editable_install", return_value=False),
             patch(
                 "deepagents_code.update_check.detect_install_method", return_value="uv"
             ),
             patch(
-                "deepagents_code.update_check.shutil.which", return_value="/usr/bin/uv"
+                "deepagents_code.update_check.update_install_lock",
+                side_effect=lock,
             ),
             patch(
                 "deepagents_code.update_check.read_installed_distribution_version",
                 return_value="9.8.7",
             ),
-            patch(
-                "deepagents_code.update_check.uninstall_extra_command",
-                return_value="uv tool install deepagents-code==9.8.7",
-            ),
             patch("deepagents_code.update_check._run_install_subprocess", run),
         ):
             outcome = await perform_uninstall_extra("ollama")
 
-        assert outcome.interrupted is True
-        assert (
-            outcome.manual_recovery_command == "uv tool install deepagents-code==9.8.7"
+        expected = (
+            "uv",
+            "--no-config",
+            "tool",
+            "install",
+            "--reinstall",
+            "-U",
+            "--python",
+            "3.13",
+            "deepagents-code[nvidia]==9.8.7",
+            "--with",
+            "langchain-custom",
         )
+        assert not holding_lock
+        run.assert_awaited_once()
+        assert run.await_args is not None
+        assert run.await_args.args[0] == expected
+        assert run.await_args.kwargs["executable"] == str(trusted_bin / executable_name)
+        assert outcome.success is False
+        assert outcome.interrupted is True
+        assert outcome.manual_recovery_command == shlex.join(expected)
 
     async def test_unknown_installed_version_refuses_rebuild(self) -> None:
         with (
@@ -428,13 +494,13 @@ class TestPerformUninstallExtra:
                 "deepagents_code.update_check.detect_install_method", return_value="uv"
             ),
             patch(
-                "deepagents_code.update_check.shutil.which", return_value="/usr/bin/uv"
-            ),
-            patch(
                 "deepagents_code.update_check.read_installed_distribution_version",
                 return_value=None,
             ),
-            patch("deepagents_code.update_check.uninstall_extra_command") as command,
+            patch("deepagents_code.update_check._uninstall_extra_argv") as command,
+            patch(
+                "deepagents_code.update_check._resolve_trusted_path_executable"
+            ) as resolve,
             patch(
                 "deepagents_code.update_check._run_install_subprocess",
                 new_callable=AsyncMock,
@@ -445,6 +511,7 @@ class TestPerformUninstallExtra:
         assert outcome.success is False
         assert "Could not determine the installed" in outcome.output
         command.assert_not_called()
+        resolve.assert_not_called()
         run.assert_not_awaited()
 
     async def test_contended_lock_skips_receipt_read_and_subprocess(self) -> None:
@@ -456,13 +523,14 @@ class TestPerformUninstallExtra:
                 "deepagents_code.update_check.detect_install_method", return_value="uv"
             ),
             patch(
-                "deepagents_code.update_check.shutil.which", return_value="/usr/bin/uv"
-            ),
-            patch(
                 "deepagents_code.update_check.update_install_lock",
                 return_value=nullcontext(False),
             ),
-            patch("deepagents_code.update_check.uninstall_extra_command", command),
+            patch("deepagents_code.update_check._uninstall_extra_argv", command),
+            patch("deepagents_code.update_check._uv_tool_receipt_data") as receipt,
+            patch(
+                "deepagents_code.update_check._resolve_trusted_path_executable"
+            ) as resolve,
             patch("deepagents_code.update_check._run_install_subprocess", run),
         ):
             outcome = await perform_uninstall_extra("ollama")
@@ -473,6 +541,8 @@ class TestPerformUninstallExtra:
         # it by hand while the holder is mid-install is what corrupts the env.
         assert outcome.manual_recovery_safe is False
         command.assert_not_called()
+        receipt.assert_not_called()
+        resolve.assert_not_called()
         run.assert_not_awaited()
 
 
@@ -622,14 +692,15 @@ class TestUninstallCli:
         )
         assert message in text
 
-    def test_success_reports_restart_guidance(self) -> None:
+    def test_success_reports_restart_guidance(self, tmp_path: Path) -> None:
         console = MagicMock()
+        log_path = tmp_path / "uninstall.log"
         with (
             patch("deepagents_code.config._is_editable_install", return_value=False),
             patch("deepagents_code.config.console", console, create=True),
             patch(
                 "deepagents_code.update_check.create_update_log_path",
-                return_value=Path("/tmp/uninstall.log"),
+                return_value=log_path,
             ),
             patch(
                 "deepagents_code.update_check.perform_uninstall_extra",
@@ -643,6 +714,7 @@ class TestUninstallCli:
         ):
             assert run_uninstall_request(name="ollama") == 0
         perform.assert_awaited_once()
+        assert log_path.is_file()
         text = " ".join(
             str(arg) for call in console.print.call_args_list for arg in call.args
         )
@@ -766,9 +838,10 @@ class TestUninstallCli:
         assert "ToolRequirementIntrospectionError" in text
         assert "receipt not found" in text
 
-    def test_failure_reports_log_and_recovery_command(self) -> None:
+    def test_failure_reports_log_and_recovery_command(self, tmp_path: Path) -> None:
         """A failed rebuild surfaces the tail of the output, log, and repair cmd."""
         console = MagicMock()
+        log_path = tmp_path / "uninstall.log"
         stale_command = MagicMock(return_value="uv tool install deepagents-code==1.0")
         with (
             patch("deepagents_code.config._is_editable_install", return_value=False),
@@ -779,7 +852,7 @@ class TestUninstallCli:
             ),
             patch(
                 "deepagents_code.update_check.create_update_log_path",
-                return_value=Path("/tmp/uninstall.log"),
+                return_value=log_path,
             ),
             patch(
                 "deepagents_code.update_check.perform_uninstall_extra",
@@ -793,9 +866,10 @@ class TestUninstallCli:
         ):
             assert run_uninstall_request(name="ollama") == 1
         stale_command.assert_not_called()
+        assert log_path.is_file()
         text = self._console_text(console)
         assert "resolver boom" in text
-        assert "/tmp/uninstall.log" in text
+        assert str(log_path) in text
         assert "uv tool install deepagents-code==9.8.7" in text
         assert "deepagents-code==1.0" not in text
         # Only the last 200 characters of output are echoed.
@@ -902,12 +976,12 @@ class TestUninstallCli:
         ],
     )
     def test_markup_like_log_path_is_safe_in_error_output(
-        self, outcome: ExtraRemovalOutcome, expected_code: int
+        self, outcome: ExtraRemovalOutcome, expected_code: int, tmp_path: Path
     ) -> None:
         """Failure and interruption paths render bracketed paths literally."""
         output = StringIO()
-        console = Console(file=output, color_system=None)
-        log_path = Path("/tmp/[/red]/uninstall.log")
+        console = Console(file=output, color_system=None, soft_wrap=True)
+        log_path = tmp_path / "[/red]" / "uninstall.log"
         with (
             patch("deepagents_code.config._is_editable_install", return_value=False),
             patch("deepagents_code.config.console", console, create=True),
@@ -923,6 +997,7 @@ class TestUninstallCli:
         ):
             assert run_uninstall_request(name="ollama") == expected_code
 
+        assert log_path.is_file()
         assert str(log_path) in output.getvalue()
 
     @pytest.mark.parametrize(
@@ -1194,10 +1269,13 @@ async def test_uninstall_slash_protected_extra_is_refused(tmp_path: Path) -> Non
     assert "base dependency" in text
 
 
-async def test_uninstall_slash_reports_failure_with_recovery_command() -> None:
+async def test_uninstall_slash_reports_failure_with_recovery_command(
+    tmp_path: Path,
+) -> None:
     """A failed removal surfaces the log path and the repair command."""
     app = DeepAgentsApp()
     app._mount_message = AsyncMock()
+    log_path = tmp_path / "uninstall.log"
     stale_command = MagicMock(return_value="uv tool install deepagents-code==1.0")
     with (
         patch("deepagents_code.config._is_editable_install", return_value=False),
@@ -1208,7 +1286,7 @@ async def test_uninstall_slash_reports_failure_with_recovery_command() -> None:
         ),
         patch(
             "deepagents_code.update_check.create_update_log_path",
-            return_value=Path("/tmp/uninstall.log"),
+            return_value=log_path,
         ),
         patch(
             "deepagents_code.update_check.perform_uninstall_extra",
@@ -1223,11 +1301,12 @@ async def test_uninstall_slash_reports_failure_with_recovery_command() -> None:
         await app._handle_uninstall_command("/uninstall ollama")
 
     stale_command.assert_not_called()
+    assert log_path.is_file()
     text = " ".join(
         str(call.args[0]._content) for call in app._mount_message.await_args_list
     )
     assert "resolver exploded" in text
-    assert "/tmp/uninstall.log" in text
+    assert str(log_path) in text
     assert "uv tool install deepagents-code==9.8.7" in text
     assert "deepagents-code==1.0" not in text
 

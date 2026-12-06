@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import anyio
 import httpx
@@ -2428,6 +2428,34 @@ class TestFindOauthChallenge:
 class TestFormatLoginFailure:
     """Tests for the token-safe summary helper used in app + CLI logs."""
 
+    @pytest.mark.parametrize("client", [httpx, httpx2])
+    @pytest.mark.parametrize("kind", ["timeout", "connect", "forbidden"])
+    def test_nested_transport_failure_has_safe_guidance(
+        self, client, kind: str
+    ) -> None:
+        sentinel = "SECRET_OAUTH_PAYLOAD"
+        request = client.Request("POST", f"https://example.com/token?secret={sentinel}")
+        if kind == "forbidden":
+            error = client.HTTPStatusError(
+                sentinel,
+                request=request,
+                response=client.Response(403, request=request),
+            )
+            expected = "Authorization was rejected"
+        elif kind == "timeout":
+            error = client.ReadTimeout(sentinel, request=request)
+            expected = "timed out"
+        else:
+            error = client.ConnectError(sentinel, request=request)
+            expected = "Could not connect"
+        exc = ExceptionGroup(sentinel, [ExceptionGroup(sentinel, [error])])
+        assert format_login_failure(exc) == "ExceptionGroup -> [ExceptionGroup]"
+        summary = format_login_failure(exc, include_login_hint=True)
+        assert expected in summary
+        assert "retry login" in summary
+        assert sentinel not in summary
+        assert "example.com" not in summary
+
     def test_returns_reauth_message_for_nested_reauth_error(self) -> None:
         """ExceptionGroup wrapping `MCPReauthRequiredError` surfaces its message."""
         exc = ExceptionGroup(
@@ -2452,7 +2480,52 @@ class TestFormatLoginFailure:
         exc = FakeMcpError(sentinel)
         summary = format_login_failure(exc)
         assert sentinel not in summary
-        assert "FakeMcpError" in summary
+        assert summary == "FakeMcpError"
+        login_summary = format_login_failure(exc, include_login_hint=True)
+        assert "Retry login" in login_summary
+        assert sentinel not in login_summary
+
+    @pytest.mark.parametrize("wrapped", [False, True])
+    def test_slack_disabled_app_has_safe_remediation(self, *, wrapped: bool) -> None:
+        from mcp.shared.exceptions import MCPError
+
+        error = MCPError(
+            code=-32000,
+            message=(
+                "App is not enabled for Slack MCP server access. "
+                "Please enable it here: "
+                "https://api.slack.com/apps/A0CCRHL9PGS/app-assistant"
+            ),
+            data={"access_token": "TOKEN_PAYLOAD_DO_NOT_LEAK"},
+        )
+        exc = ExceptionGroup("TOKEN_PAYLOAD_DO_NOT_LEAK", [error]) if wrapped else error
+        summary = format_login_failure(exc)
+        assert "Ask an app owner" in summary
+        assert "Slack Model Context Protocol (MCP) Server" in summary
+        assert "https://api.slack.com/apps/A0CCRHL9PGS/app-assistant" in summary
+        assert "retry login" in summary
+        assert "TOKEN_PAYLOAD_DO_NOT_LEAK" not in summary
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "TOKEN_PAYLOAD_DO_NOT_LEAK",
+            (
+                "App is not enabled for Slack MCP server access. "
+                "Please enable it here: https://evil.test/apps/A123/app-assistant"
+            ),
+            (
+                "App is not enabled for Slack MCP server access. "
+                "Please enable it here: "
+                "https://api.slack.com/apps/A123/app-assistant?token=SECRET"
+            ),
+        ],
+    )
+    def test_unknown_mcp_errors_do_not_expose_messages(self, message: str) -> None:
+        from mcp.shared.exceptions import MCPError
+
+        summary = format_login_failure(MCPError(code=-32000, message=message))
+        assert summary == "MCPError"
 
     def test_preserves_message_for_config_errors(self) -> None:
         """Config errors are pre-handshake and token-free, so keep the message.
@@ -4149,6 +4222,64 @@ class TestLogin:
         assert ui.authorize_urls, "authorize URL must be shown"
         shown_url, _opened = ui.authorize_urls[0]
         assert "team=T01234567" in shown_url
+
+    @pytest.mark.parametrize("secret", [None, "test-app-secret"])
+    async def test_slack_custom_app_login(
+        self, secret: str | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Login uses the selected app without reusing another app's grant."""
+        from deepagents_code.mcp_auth import login
+        from deepagents_code.mcp_oauth_ui import OAuthInteraction
+        from deepagents_code.mcp_providers.slack import _SLACK_REDIRECT_URI
+
+        url = "https://mcp.slack.com/mcp"
+        default = FileTokenStorage("slack", server_url=url)
+        await default.set_tokens(_make_tokens("default-app-token"))
+        oauth = {"client_id": "custom-app"}
+        if secret:
+            monkeypatch.setenv("SLACK_APP_SECRET", secret)
+            oauth["client_secret"] = "${SLACK_APP_SECRET}"
+        selected = FileTokenStorage(
+            "slack", server_url=url, oauth_client_id="custom-app"
+        )
+        other = FileTokenStorage("slack", server_url=url, oauth_client_id="other-app")
+        assert len({default.path, selected.path, other.path}) == 3
+        ui = AsyncMock(spec=OAuthInteraction)
+
+        async def handshake(transport: StreamableHttpTransport) -> None:
+            provider = transport.auth
+            assert isinstance(provider, OAuthClientProvider)
+            assert await provider.context.storage.get_tokens() is None
+            info = await provider.context.storage.get_client_info()
+            assert info is not None
+            assert info.client_id == "custom-app"
+            assert info.client_secret == secret
+            assert info.redirect_uris is not None
+            assert str(info.redirect_uris[0]) == _SLACK_REDIRECT_URI
+            assert info.token_endpoint_auth_method == (
+                "client_secret_post" if secret else "none"
+            )
+            await provider.context.storage.set_tokens(_make_tokens("custom-app-token"))
+
+        with patch("deepagents_code.mcp_auth._drive_handshake", handshake):
+            await login(
+                server_name="slack",
+                server_config={
+                    "type": "http",
+                    "url": url,
+                    "auth": "oauth",
+                    "oauth": oauth,
+                },
+                ui=ui,
+            )
+        selected_tokens = await selected.get_tokens()
+        default_tokens = await default.get_tokens()
+        assert selected_tokens is not None
+        assert selected_tokens.access_token == "custom-app-token"
+        assert default_tokens is not None
+        assert default_tokens.access_token == "default-app-token"
+        assert await other.get_tokens() is None
+        ui.show_success.assert_awaited_once()
 
     async def test_slack_preseed_is_idempotent(self) -> None:
         """Preseeding Slack client info a second time reads rather than writes."""

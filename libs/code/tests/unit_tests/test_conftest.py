@@ -103,6 +103,9 @@ def test_windows_loopback_socket_allows_udp_loopback(
 
 @pytest.mark.parametrize(("family", "host"), _EXTERNAL_CASES)
 @pytest.mark.parametrize("kind", [socket.SOCK_STREAM, socket.SOCK_DGRAM])
+@pytest.mark.filterwarnings(
+    r"default:^A test tried to use socket\.socket\.$:UserWarning"
+)
 def test_windows_loopback_socket_blocks_external_connects(
     windows_loopback_socket_type: type[socket.socket],
     family: socket.AddressFamily,
@@ -118,6 +121,9 @@ def test_windows_loopback_socket_blocks_external_connects(
 
 
 @pytest.mark.parametrize(("family", "host"), _EXTERNAL_CASES)
+@pytest.mark.filterwarnings(
+    r"default:^A test tried to use socket\.socket\.$:UserWarning"
+)
 def test_windows_loopback_socket_blocks_external_udp_sendto(
     windows_loopback_socket_type: type[socket.socket],
     family: socket.AddressFamily,
@@ -131,6 +137,9 @@ def test_windows_loopback_socket_blocks_external_udp_sendto(
             sender.sendto(b"blocked", 0, (host, 9))
 
 
+@pytest.mark.filterwarnings(
+    r"default:^A test tried to use socket\.socket\.$:UserWarning"
+)
 def test_windows_loopback_socket_guards_destinationless_send_apis(
     windows_loopback_socket_type: type[socket.socket],
     monkeypatch: pytest.MonkeyPatch,
@@ -150,6 +159,9 @@ def test_windows_loopback_socket_guards_destinationless_send_apis(
             sender.sendfile(payload)
 
 
+@pytest.mark.filterwarnings(
+    r"default:^A test tried to use socket\.socket\.$:UserWarning"
+)
 def test_windows_loopback_socket_guards_sendmsg_when_available(
     windows_loopback_socket_type: type[socket.socket],
 ) -> None:
@@ -162,6 +174,9 @@ def test_windows_loopback_socket_guards_sendmsg_when_available(
             sendmsg([b"blocked"], [], 0, ("192.0.2.1", 9))
 
 
+@pytest.mark.filterwarnings(
+    r"default:^A test tried to use socket\.socket\.$:UserWarning"
+)
 def test_windows_loopback_socket_guards_sendmsg_afalg_when_available(
     windows_loopback_socket_type: type[socket.socket],
 ) -> None:

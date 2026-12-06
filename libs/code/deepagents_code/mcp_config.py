@@ -1,7 +1,7 @@
 """Validation and environment-variable expansion for MCP server config.
 
 Resolves `${VAR}` and `${VAR:-default}` references in the supported
-configuration fields (`command`, `url`, `args`, `env`, `headers`) and
+configuration fields (`command`, `url`, `args`, `env`, `headers`, `oauth`) and
 validates their types. A `${VAR:-default}` reference falls back to
 `default` when `VAR` is unset *or* empty (POSIX `:-` semantics).
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import re
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -87,6 +88,58 @@ def _interpolate_env(value: str, *, field: str) -> str:
     return _ENV_REF_RE.sub(replace, value)
 
 
+_DISPLAY_SECRET_NAME_MARKERS = (
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "AUTH",
+    "COOKIE",
+)
+"""Variable-name substrings whose values `preview_env_interpolation` masks.
+
+Broader than the credential-option markers in `config_manifest`: a preview is
+printed to a terminal that may be recorded or shared, so err toward masking.
+"""
+
+
+def preview_env_interpolation(value: str) -> str:
+    """Expand `${VAR}` references in `value` for display in an approval prompt.
+
+    Follows `_interpolate_env` semantics against the active environment but never
+    raises: an unset variable renders as `<unset VAR>`, and a variable whose name
+    looks secret renders as `<VAR>` rather than its value. Malformed references
+    pass through verbatim.
+
+    Args:
+        value: Raw configuration text, such as a stdio command summary or URL.
+
+    Returns:
+        The display string.
+    """
+    from deepagents_code.config import active_environment
+
+    environ = active_environment()
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if any(marker in name.upper() for marker in _DISPLAY_SECRET_NAME_MARKERS):
+            return f"<{name}>"
+        default = match.group(2)
+        resolved = environ.get(name)
+        if resolved:
+            return resolved
+        if default is not None:
+            return default
+        if resolved is not None:
+            return resolved
+        return f"<unset {name}>"
+
+    return _ENV_REF_RE.sub(replace, value)
+
+
 def _resolve_string(value: object, *, field: str) -> str:
     """Validate and interpolate one string field.
 
@@ -132,7 +185,7 @@ def resolve_mcp_server_env(
 ) -> dict[str, Any]:
     """Resolve `${VAR}` references in one MCP server's supported fields.
 
-    Interpolates the `command`, `url`, `args`, `env`, and `headers`
+    Interpolates the `command`, `url`, `args`, `env`, `headers`, and `oauth`
     fields (see `_interpolate_env` for the reference syntax); every other
     field is copied through verbatim. The input is not mutated.
 
@@ -148,6 +201,7 @@ def resolve_mcp_server_env(
             scalar value, or `args`/`env`/`headers` with the wrong container
             type.
         RuntimeError: If a required environment variable is unset.
+        ValueError: If Slack app settings are invalid.
     """  # noqa: DOC502 - `RuntimeError` is raised by `_interpolate_env`
     resolved: dict[str, Any] = copy.deepcopy(dict(server_config))
     prefix = f"mcpServers.{server_name}"
@@ -166,7 +220,7 @@ def resolve_mcp_server_env(
             for index, value in enumerate(args)
         ]
 
-    for name in ("env", "headers"):
+    for name in ("env", "headers", "oauth"):
         if name not in resolved:
             continue
         values = resolved[name]
@@ -175,4 +229,43 @@ def resolve_mcp_server_env(
             raise TypeError(msg)
         resolved[name] = _resolve_mapping_values(values, field=f"{prefix}.{name}")
 
+    _validate_slack_oauth_config(server_name, resolved)
     return resolved
+
+
+def _validate_slack_oauth_config(
+    server_name: str, server_config: Mapping[str, object]
+) -> None:
+    """Reject invalid Slack app settings without exposing credential values.
+
+    Raises:
+        TypeError: If `oauth` is not a mapping.
+        ValueError: If the settings or server are unsupported.
+    """
+    if "oauth" not in server_config:
+        return
+    prefix = f"mcpServers.{server_name}.oauth"
+    oauth = server_config["oauth"]
+    if not isinstance(oauth, dict):
+        msg = f"{prefix} must be a dictionary"
+        raise TypeError(msg)
+    if oauth.keys() - {"client_id", "client_secret"} or "client_id" not in oauth:
+        msg = f"{prefix} requires client_id and supports only an optional client_secret"
+        raise ValueError(msg)
+    for name, value in oauth.items():
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or re.search(r"[\x00-\x1f\x7f]", value)
+        ):
+            msg = (
+                f"{prefix}.{name} must be a non-empty string without control characters"
+            )
+            raise ValueError(msg)
+    url = server_config.get("url")
+    host = urlparse(url).hostname if isinstance(url, str) else None
+    if server_config.get("auth") != "oauth" or not (
+        host and (host == "slack.com" or host.endswith(".slack.com"))
+    ):
+        msg = f"{prefix} is supported only for Slack servers with auth: oauth"
+        raise ValueError(msg)

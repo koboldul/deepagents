@@ -244,13 +244,17 @@ def token_store_dir() -> Path:
     return DEFAULT_STATE_DIR / "mcp-tokens"
 
 
-def _token_file_stem(server_name: str, server_url: str | None) -> str:
+def _token_file_stem(
+    server_name: str, server_url: str | None, oauth_client_id: str | None = None
+) -> str:
     """Return a path-safe storage stem for this server identity.
 
     Safety of the stem depends on `server_name` already having passed
     `_SERVER_NAME_RE` in `_validate_server_config` — the URL is hashed
     to a hex digest, so only the server name can carry path separators.
     """
+    if oauth_client_id is not None:
+        server_url = json.dumps([server_url, oauth_client_id])
     if server_url is None:
         return server_name
     digest = hashlib.sha256(server_url.encode("utf-8")).hexdigest()[:16]
@@ -290,7 +294,13 @@ async def _join_task_deferring_cancellation[T](
 class FileTokenStorage(TokenStorage):
     """File-backed `TokenStorage` under the selected profile's state directory."""
 
-    def __init__(self, server_name: str, *, server_url: str | None = None) -> None:
+    def __init__(
+        self,
+        server_name: str,
+        *,
+        server_url: str | None = None,
+        oauth_client_id: str | None = None,
+    ) -> None:
         """Bind this storage to a configured MCP server identity.
 
         Raises:
@@ -308,11 +318,14 @@ class FileTokenStorage(TokenStorage):
             raise ValueError(msg)
         self._server_name = server_name
         self._server_url = server_url
+        self._oauth_client_id = oauth_client_id
 
     @property
     def path(self) -> Path:
         """On-disk token file path for this server."""
-        stem = _token_file_stem(self._server_name, self._server_url)
+        stem = _token_file_stem(
+            self._server_name, self._server_url, self._oauth_client_id
+        )
         return token_store_dir() / f"{stem}.json"
 
     @property
@@ -523,7 +536,7 @@ class FileTokenStorage(TokenStorage):
             return None
         try:
             return float(raw)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             # Log the value's type, never the value itself — the sidecar lives
             # next to the bearer token in the same JSON envelope, so a
             # misplaced token string would land here.
@@ -1786,6 +1799,7 @@ def build_oauth_provider(
     extra_auth_params: dict[str, str] | None = None,
     interactive: bool = True,
     ui: OAuthInteraction | None = None,
+    oauth: Mapping[str, str] | None = None,
 ) -> OAuthClientProvider:
     """Construct an `OAuthClientProvider` for an MCP server.
 
@@ -1797,13 +1811,14 @@ def build_oauth_provider(
         interactive: Whether the provider may prompt on stdin.
         ui: Interaction surface used for URL display and paste-back
             input in interactive mode.
+        oauth: Validated Slack app credentials from the server configuration.
 
     Returns:
         A configured `OAuthClientProvider`.
     """
     from deepagents_code.mcp_providers import resolve_provider
 
-    policy = resolve_provider(server_url)
+    policy = resolve_provider(server_url, oauth=oauth)
     redirect_uri: str | None = None
 
     if interactive:
@@ -1992,19 +2007,56 @@ async def _run_device_flow(
     raise RuntimeError(msg)
 
 
-def format_login_failure(exc: BaseException) -> str:
+def _slack_mcp_setup_failure(exc: BaseException) -> str | None:
+    """Return safe setup guidance for Slack's disabled-app rejection, if present."""
+    from mcp.shared.exceptions import MCPError
+
+    visited: set[int] = set()
+    stack = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, MCPError) and (
+            match := re.fullmatch(
+                r"App is not enabled for Slack MCP server access\. "
+                r"Please enable it here: "
+                r"https://api\.slack\.com/apps/(A[A-Z0-9]+)/app-assistant",
+                current.message,
+            )
+        ):
+            return (
+                "Slack MCP access is disabled for this app. Ask an app owner to "
+                "enable 'Slack Model Context Protocol (MCP) Server' under Agents "
+                f"at https://api.slack.com/apps/{match[1]}/app-assistant, "
+                "then retry login."
+            )
+        if isinstance(current, BaseExceptionGroup):
+            stack.extend(current.exceptions)
+        cause = current.__cause__ or current.__context__
+        if cause is not None:
+            stack.append(cause)
+    return None
+
+
+def format_login_failure(
+    exc: BaseException, *, include_login_hint: bool = False
+) -> str:
     """Return a token-safe single-line summary of an OAuth-login exception.
 
     OAuth handshakes commonly surface as `ExceptionGroup` (anyio task
     groups) or as MCP-SDK errors whose `args`/`repr` may include an
     `OAuthToken`. Never call `str()`/`repr()` on the raw exception for
     display or logging — instead, prefer a known-safe nested
-    `MCPReauthRequiredError` message, fall back to the messages of our
+    `MCPReauthRequiredError` message or recognized Slack setup guidance,
+    fall back to the messages of our
     own loopback-related exception types, and degrade to a class-name
     chain for anything else.
 
     Args:
         exc: Root exception caught from the login worker.
+        include_login_hint: Add recovery guidance only during an explicit login.
 
     Returns:
         A user-displayable string that is safe to log and to render.
@@ -2012,6 +2064,9 @@ def format_login_failure(exc: BaseException) -> str:
     reauth = find_reauth_required(exc)
     if reauth is not None:
         return str(reauth)
+    slack_setup = _slack_mcp_setup_failure(exc)
+    if slack_setup is not None:
+        return slack_setup
 
     from deepagents_code.mcp_oauth_ui import MCPLoginAbortedError
     from deepagents_code.mcp_tools import MCPConfigError
@@ -2045,7 +2100,48 @@ def format_login_failure(exc: BaseException) -> str:
             )
             break
         current = current.__cause__ or current.__context__
-    return " -> ".join(parts) if parts else type(exc).__name__
+    chain = " -> ".join(parts) if parts else type(exc).__name__
+    return f"{_login_failure_hint(exc)} ({chain})" if include_login_hint else chain
+
+
+def _login_failure_hint(exc: BaseException) -> str:
+    """Return safe recovery guidance for nested transport failures."""
+    pending = [exc]
+    visited: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, (httpx.HTTPStatusError, httpx2.HTTPStatusError)):
+            status = current.response.status_code
+            if status in {401, 403}:
+                return (
+                    "Authorization was rejected. Check the MCP app's credentials "
+                    "and access permissions, then retry login."
+                )
+            return (
+                f"The MCP authorization service returned HTTP {status}. "
+                "Check the server configuration and retry login."
+            )
+        if isinstance(
+            current, (httpx.TimeoutException, httpx2.TimeoutException, TimeoutError)
+        ):
+            return "MCP login timed out. Check your connection and retry login."
+        if isinstance(current, (httpx.TransportError, httpx2.TransportError)):
+            return (
+                "Could not connect during MCP login. Check your connection "
+                "and MCP server URL, then retry login."
+            )
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(reversed(current.exceptions))
+        cause = current.__cause__ or current.__context__
+        if cause is not None:
+            pending.append(cause)
+    return (
+        "MCP login failed. Retry login; if it keeps failing, "
+        "check the MCP server's OAuth configuration."
+    )
 
 
 def find_reauth_required(exc: BaseException) -> MCPReauthRequiredError | None:
@@ -2210,7 +2306,7 @@ async def login(
         raise ValueError(msg)
     try:
         resolved_config = resolve_mcp_server_env(server_name, server_config)
-    except (RuntimeError, TypeError) as exc:
+    except (RuntimeError, TypeError, ValueError) as exc:
         # Re-raise as MCPConfigError (a ValueError) so callers' existing
         # config-error handling catches it, and `format_login_failure`
         # preserves the actionable, field-scoped message instead of
@@ -2219,8 +2315,13 @@ async def login(
 
     from deepagents_code.mcp_providers import resolve_provider
 
-    storage = FileTokenStorage(server_name, server_url=resolved_config["url"])
-    policy = resolve_provider(resolved_config["url"])
+    oauth = resolved_config.get("oauth")
+    storage = FileTokenStorage(
+        server_name,
+        server_url=resolved_config["url"],
+        oauth_client_id=oauth["client_id"] if oauth else None,
+    )
+    policy = resolve_provider(resolved_config["url"], oauth=oauth)
     result = await policy.run_login(
         server_name=server_name,
         server_url=resolved_config["url"],
@@ -2243,7 +2344,12 @@ async def login(
     provider = build_oauth_provider(
         server_name=server_name,
         server_url=resolved_config["url"],
-        storage=_FreshLoginTokenStorage(server_name, server_url=resolved_config["url"]),
+        storage=_FreshLoginTokenStorage(
+            server_name,
+            server_url=resolved_config["url"],
+            oauth_client_id=oauth["client_id"] if oauth else None,
+        ),
+        oauth=oauth,
         extra_auth_params=result.extra_auth_params or None,
         ui=ui,
     )

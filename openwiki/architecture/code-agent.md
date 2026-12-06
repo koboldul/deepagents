@@ -1,20 +1,12 @@
 ---
 type: architecture
-title: dcode Client and Agent Server
-description: dcode separates a Textual presentation client from a managed LangGraph agent server. It documents server-owned execution and accounting alongside the UI-only QuickJS subagent fan-out, safe rendering, cost acknowledgement, and prompt-composition regression boundaries.
-tags: [dcode, deepagents-code, client-server, langgraph, textual, subagents]
+title: Deep Agents Code Architecture
+description: dcode runs its Deep Agents graph in a managed LangGraph server while interactive, headless, and ACP clients own their presentation and session-specific interaction. This page describes launch readiness, workspace-scoped runtimes and model transport, private operations, offload safety, and Hooks v2 boundaries.
+tags: [dcode, deepagents, agent-server, workspace, model-catalog, offload, hooks, terminal-ui, headless, acp]
 verified:
   - by: openwiki/0.4.2
-    at: 2026-10-02T08:06:05.669Z
+    at: 2026-12-01T08:05:31.416Z
 sources:
-  - id: openwiki-source-6f5b1b7a043ee1d414708793
-    resource: repo://libs/code/ARCHITECTURE.md
-  - id: openwiki-source-3396dda6599f7426e19ed526
-    resource: repo://libs/code/deepagents_code/__init__.py
-  - id: openwiki-source-5e41cb15122d503b08dad541
-    resource: repo://libs/code/deepagents_code/__main__.py
-  - id: openwiki-source-1728494bdd59604ce9b5f65b
-    resource: repo://libs/code/deepagents_code/_server_config.py
   - id: openwiki-source-4d4186e9d62fb4abe495cdd0
     resource: repo://libs/code/deepagents_code/acp.py
   - id: openwiki-source-05106e66a949150d557266a2
@@ -23,158 +15,162 @@ sources:
     resource: repo://libs/code/deepagents_code/app.py
   - id: openwiki-source-b9ef532d79a0667acf40e58b
     resource: repo://libs/code/deepagents_code/client/launch/server_manager.py
+  - id: openwiki-source-074ce96a8baea27a6c43328b
+    resource: repo://libs/code/deepagents_code/client/launch/server.py
+  - id: openwiki-source-ecf20e7a2684ba0d2ae7d701
+    resource: repo://libs/code/deepagents_code/client/non_interactive.py
   - id: openwiki-source-b7d66cbdbe9dae9f133a7c5e
     resource: repo://libs/code/deepagents_code/client/remote_client.py
-  - id: openwiki-source-2fb89d2b59c886d0cb3ee3ea
-    resource: repo://libs/code/deepagents_code/config_manifest.py
-  - id: openwiki-source-fa408b1d4395cf38b0e4e5ff
-    resource: repo://libs/code/deepagents_code/hooks/models/domain.py
-  - id: openwiki-source-6edbdd620f44ae4fba5cde4b
-    resource: repo://libs/code/deepagents_code/hooks/projection.py
+  - id: openwiki-source-a56bc888b2c3520dd1147a79
+    resource: repo://libs/code/deepagents_code/hooks/client.py
+  - id: openwiki-source-15ae143d10ab05659f6fac9c
+    resource: repo://libs/code/deepagents_code/hooks/interrupt.py
+  - id: openwiki-source-aa3e9529d99dae1ecc1669fa
+    resource: repo://libs/code/deepagents_code/hooks/loading.py
+  - id: openwiki-source-86b89dcd6cd128907bd5792c
+    resource: repo://libs/code/deepagents_code/hooks/runtime.py
+  - id: openwiki-source-95960a358c0efd2540b626cf
+    resource: repo://libs/code/deepagents_code/hooks/server_middleware.py
+  - id: openwiki-source-8b4f8f6f9fb3f7e2799571e1
+    resource: repo://libs/code/deepagents_code/launch_status.py
   - id: openwiki-source-2e03fee957625ca21a1c21af
     resource: repo://libs/code/deepagents_code/main.py
-  - id: openwiki-source-e59c3d25feac176713c41be3
-    resource: repo://libs/code/deepagents_code/mcp_middleware.py
+  - id: openwiki-source-7e241f30f5c7753642ea34d5
+    resource: repo://libs/code/deepagents_code/model_api.py
+  - id: openwiki-source-5afb93f98c34330c27609db2
+    resource: repo://libs/code/deepagents_code/model_catalog.py
+  - id: openwiki-source-ece74ecc87a2bc395b3ce368
+    resource: repo://libs/code/deepagents_code/model_metadata.py
+  - id: openwiki-source-ea1089f0d7536fbc96c64866
+    resource: repo://libs/code/deepagents_code/offload_api.py
+  - id: openwiki-source-e910f60434eab1ae29c9c630
+    resource: repo://libs/code/deepagents_code/program_status.py
   - id: openwiki-source-a9eb680bb6bdae179f52a3ac
     resource: repo://libs/code/deepagents_code/server_graph.py
-  - id: openwiki-source-c817008792b0375d78348c10
-    resource: repo://libs/code/deepagents_code/system_prompt.md
-  - id: openwiki-source-1326222fbf96b7f18194e63b
-    resource: repo://libs/code/deepagents_code/tui/modals/session_cost.py
-  - id: openwiki-source-29a60a7d68da0bf4ec625403
-    resource: repo://libs/code/deepagents_code/tui/textual_adapter.py
-  - id: openwiki-source-9b7dc6bc03826e98808c6a5c
-    resource: repo://libs/code/deepagents_code/tui/widgets/subagent_panel.py
-  - id: openwiki-source-17253964e859bb0abf2094e8
-    resource: repo://libs/code/deepagents_code/workspace_diagnostics.py
-  - id: openwiki-source-030d8bd153a9c3ea2a99cb7d
-    resource: repo://libs/code/deepagents_code/workspace.py
-  - id: openwiki-source-599fbd14ff0c0636bf987169
-    resource: repo://libs/code/tests/unit_tests/hooks/test_engine.py
-  - id: openwiki-source-5d8ba8d4a18a79ed18cff663
-    resource: repo://libs/code/tests/unit_tests/smoke_tests/test_system_prompt.py
-  - id: openwiki-source-11d6c59d85493653aee76558
-    resource: repo://libs/code/tests/unit_tests/test_app.py
-  - id: openwiki-source-754b557086d66d3d7cb0a983
-    resource: repo://libs/code/tests/unit_tests/test_config_manifest.py
-  - id: openwiki-source-07907fdeb54ce7ca01b238f2
-    resource: repo://libs/code/tests/unit_tests/test_mcp_middleware.py
-  - id: openwiki-source-439d3e6c6f1b62e6d282df3f
-    resource: repo://libs/code/tests/unit_tests/test_remote_client.py
-  - id: openwiki-source-784e764f7f5eb5169220c3d2
-    resource: repo://libs/code/tests/unit_tests/test_server_graph.py
-  - id: openwiki-source-1a6f29d92c06e090d07c1c02
-    resource: repo://libs/code/tests/unit_tests/tui/modals/test_session_cost.py
-  - id: openwiki-source-858adb0b37b830c11324604e
-    resource: repo://libs/code/tests/unit_tests/tui/test_subagent_stream.py
-  - id: openwiki-source-6e1b5f814914e0803f7035eb
-    resource: repo://libs/code/tests/unit_tests/tui/widgets/test_subagent_panel.py
-generated: { by: "openwiki/0.4.2", at: "2026-10-02T08:06:05.669Z" }
+  - id: openwiki-source-e9a7ab29b270179f4eea7107
+    resource: repo://libs/code/deepagents_code/tui/widgets/model_selector.py
+  - id: openwiki-source-49979ea2511a33d679dbbf04
+    resource: repo://libs/code/tests/unit_tests/hooks/test_server_lifecycle.py
+  - id: openwiki-source-9e2836fc0f978f6fd8407320
+    resource: repo://libs/code/tests/unit_tests/test_app_program_status.py
+  - id: openwiki-source-e012c5898b6bc6cb1317467d
+    resource: repo://libs/code/tests/unit_tests/test_model_catalog.py
+  - id: openwiki-source-669a6d1361755f2deb4515d2
+    resource: repo://libs/code/tests/unit_tests/test_model_metadata.py
+generated: { by: "openwiki/0.4.2", at: "2026-12-01T08:05:31.416Z" }
 ---
 
-# dcode Client and Agent Server
+# Deep Agents Code Architecture
 
-`deepagents-code` (`dcode`) is a reference terminal coding-agent product: it packages the `deepagents` SDK harness with a terminal experience, persistence, tools, skills, and optional sandboxed execution. In ordinary operation it has two separate processes: the **Textual client** owns presentation, input, approvals, and local display state; the **managed local server** owns graph execution, models, tools, memory, skills, backend, checkpoints, and durable cost. ACP is a separate direct, in-process graph path, not a third client of the managed server.
+`deepagents-code` (`dcode`) is a client/server terminal coding agent. The client owns terminal presentation, session ownership, local configuration and trusted local hook execution. The server owns the compiled Deep Agents/LangGraph runtime, tools, MCP sessions, checkpoint-visible agent state, and operations that must atomically inspect or change a thread. The normal client is a thin `RemoteAgent` adapter over LangGraph HTTP and SSE: it forwards stream context and converts streamed wire messages for the UI rather than reimplementing graph execution.
+
+## Execution surfaces
+
+| Surface | Client role | Graph/runtime role |
+|---|---|---|
+| Interactive CLI | Textual `DeepAgentsApp` renders streaming output, approvals, questions, selectors, hooks, and terminal status. | A local `langgraph dev` child process builds and serves `agent`; the app talks to it through `RemoteAgent`. |
+| Headless CLI (`-n`) | `run_non_interactive()` selects/reserves a thread, writes response text to stdout, and handles hooks and restricted approvals without a TUI. | A scoped local server session executes one task with `interactive=False`; project hooks require explicit `--trust-project-hooks`. |
+| ACP | An in-process stdio ACP server adapts a graph for each ACP session. | `_AutoGraph` establishes trusted Auto-mode context and persists it in the graph store; it is not the Textual remote-server path. |
+
+All surfaces use the graph middleware assembled by `create_cli_agent()`. The main graph receives `ServerHooksMiddleware` after approval middleware, so `PreToolUse` is evaluated before approval routing. The same middleware is added to subagents, but with `emit_stop=False`: subagent tools still get pre/post hooks while only the parent `task` boundary emits the main-agent `Stop` event. MCP timeout middleware is inside the hook wrapper, allowing `PostToolUseFailure` to observe timeouts as failed results.
+
+## Launch, readiness, and server ownership
+
+The local launcher constructs a `ServerConfig` from CLI arguments, exports that shared schema to the child environment, scaffolds a temporary `langgraph.json` workspace, and starts `langgraph_cli dev` on loopback. An unspecified port is replaced with an available ephemeral port; a requested busy port also falls back. The parent waits for `/ok`, detects child exit early, and extracts marked startup failures from the server log so provider-package and credential recovery errors survive process boundaries.
+
+The process is deliberately short-lived and owned by the client. Its environment pins profile and inherited-path carrier variables against caller overrides; on POSIX it starts in a separate session/process group and receives group-wide graceful termination followed by hard kill if necessary. Startup and cancellation cleanup stop an unhanded child, preventing a failed or cancelled launch from orphaning the server.
+
+The server lifespan starts a single background runtime prebuild while the client polls health. `GET /dcode/model` waits only until the launch model resolves, not until MCP discovery and graph assembly finish. The interactive app can therefore paint with model metadata and then poll `GET /dcode/mcp/status` for a versioned snapshot of runtime state and MCP discovery progress. That status endpoint is loopback-only; it reports sanitized public errors while full diagnostics remain in the owned server log. If construction fails after early model readiness, the server records `RuntimeBuildError` in launch status instead of silently serving a partially usable graph.
 
 ```mermaid
 sequenceDiagram
-    participant CLI as dcode CLI
     participant TUI as Textual client
-    participant Launch as Server manager
-    participant Server as LangGraph server
-    participant Remote as RemoteAgent
-    CLI->>TUI: normal interactive launch
-    TUI->>Launch: background startup
-    Launch->>Server: start local graph service
-    Launch-->>TUI: RemoteAgent and owned process
-    TUI->>Remote: input with thread and workspace context
-    Remote->>Server: HTTP and SSE graph request
-    Server-->>Remote: messages interrupts and custom events
-    Remote-->>TUI: converted stream events
-    TUI->>TUI: render messages approvals and fan-out
+    participant Launcher as ServerProcess
+    participant Server as langgraph dev
+    participant Runtime as cached server runtime
+    TUI->>Launcher: start with ServerConfig
+    Launcher->>Server: spawn on loopback port
+    Launcher->>Server: poll GET /ok
+    Server->>Runtime: prebuild once
+    TUI->>Server: GET /dcode/model
+    Runtime-->>TUI: model metadata when resolved
+    TUI->>Server: GET /dcode/mcp/status
+    Server-->>TUI: MCP and runtime progress
+    TUI->>Server: SSE graph stream with workspace context
+    Server->>Runtime: choose bound workspace graph
 ```
 
-*The server executes and persists the graph; the TUI consumes the stream and owns only its presentation state.*
+*The interactive client becomes usable after model readiness while the server remains authoritative for later runtime and MCP readiness.*
 
-## Entrypoints and ownership
+## Workspace binding and runtime selection
 
-`python -m deepagents_code` obtains the package's lazy `cli_main` attribute, avoiding import of `main.py` and its startup machinery until the command actually runs. Normal interactive and headless runs use `start_server_and_get_agent`: it resolves and exports `ServerConfig`, scaffolds a temporary LangGraph project with a SQLite checkpointer module, starts `langgraph dev`, waits until the `agent` graph is ready, and returns a workspace-bound `RemoteAgent`. A failed or cancelled startup before handoff stops the process; the caller that receives a completed handoff owns eventual cleanup.
+A graph invocation with server execution context requires both a thread ID and a workspace payload. `make_graph()` validates that binding and selects the workspace runtime; it does not let a client select an arbitrary graph or model environment. `POST /dcode/threads/{thread_id}/workspace` resolves the server-side workspace policy, binds it durably to the thread, initializes the LangGraph thread row, and returns the validated binding plus MCP presentation data. Client-provided policy is only a session claim: unknown request fields are rejected, project-policy fields cannot be claimed by the client, and a mismatching claim is a conflict.
 
-`run_textual_app` keeps startup at the UI boundary. Given `server_kwargs` but no agent, it renders connection state and starts server work in a background worker. Resume resolution is asynchronous; focused app tests cover deferred startup, resume ordering, recovery, approvals, and teardown.
+The server caches a runtime by workspace identity and full runtime fingerprint, with a bounded LRU of 32 entries. It reuses expensive server-owned resources—agent, sandbox backend, MCP discovery, and compaction policy—rather than rebuilding them per request. Access-policy or project-policy drift after binding fails closed with a workspace conflict and allowlisted diagnostics. By contrast, a changed model, model parameters, prompt, or other runtime-only setting changes the runtime cache key and rebuilds a runtime while preserving the durable thread binding and checkpoints. A process-wide sandbox and LangSmith tracing configuration impose additional sharing constraints: incompatible workspaces are refused rather than retargeting an existing process-wide resource.
 
-`RemoteAgent` wraps LangGraph `RemoteGraph` for HTTP and SSE, adds its cached per-thread workspace descriptor to stream context, converts serialized messages and interrupts for the client, and keeps graph state retrieval distinct from session-cost reconciliation. ACP deliberately differs: it builds a graph per ACP session from that session's model and cwd with `create_cli_agent`, bypassing the normal remote-server workspace cache; its Auto adapter persists trusted approval state and prompt metadata before streaming.
+## Private dcode HTTP boundary
 
-## Server-owned workspace and graph lifecycle
+`offload_api.app` mounts dcode-specific routes with `include_in_schema=False`, separate from public LangGraph graph APIs. These include launch metadata and MCP status, workspace bind, model resolution/catalog, side-question and accounting endpoints, and server-owned `offload`, `handoff`, and cancellation operations. The route set is an implementation boundary for the bundled dcode client, not a general externally stable API; a custom or older graph server may not register it, which `RemoteAgent` reports explicitly for offload.
 
-The server, not the client, is authoritative for execution identity. Every request is checked against a durable per-thread workspace binding. A full runtime-identity change selects a rebuilt runtime, while access-policy drift is rejected rather than silently acquiring changed privileges. Runtime caching is LRU-bounded; a configured sandbox is reserved for one workspace per server process.
+A `RemoteAgent` caches validated workspace descriptors by thread. Before streaming it puts the descriptor into graph context; before a stateful operation it ensures the HTTP thread row exists because checkpoint persistence and LangGraph's live-thread registration are separate after a server restart. Local sessions additionally attach their lease token as a request header, keeping thread ownership outside the client-supplied graph configuration.
 
-```mermaid
-flowchart TD
-    Request["Graph execution request"] --> Check["Validate thread workspace context"]
-    Check -->|"invalid"| Reject["Workspace conflict"]
-    Check -->|"valid"| Bound["Resolve durable binding"]
-    Bound --> Policy{"Access policy unchanged"}
-    Policy -->|"no"| Conflict["Reject policy drift"]
-    Policy -->|"yes"| Cached{"Runtime identity cached"}
-    Cached -->|"yes"| Reuse["Reuse LRU runtime"]
-    Cached -->|"no"| Build["Construct runtime"]
-    Build --> Run["Execute compiled graph"]
-    Reuse --> Run
-```
+## Server-authoritative models and catalogs
 
-*Validation and runtime selection are server responsibilities; no UI display event can alter a binding or cached graph.*
+Model creation stays on the inference host. The launch route returns validated, provider-independent `ModelMetadata`; the thread routes validate request shape and workspace binding before resolving a proposed main or auxiliary model in the bound runtime's saved environment. The client applies returned metadata to its local runtime display state and does not construct a provider model. Failed validation or configuration yields 422, binding conflict yields 409, and unavailable environments or unexpected resolution failures yield 503; a failed switch leaves the active client selection intact.
 
-For a workspace outside the launch project, `ServerConfig.resolve_workspace` drops launch-project MCP configuration, sandbox setup, and extension paths, then resolves extension trust for the target project. Workspace diagnostics compare and report only a bounded policy allowlist: paths, model specifications and parameters, prompts, environment values, and credentials are excluded.
+The private workspace-bound `POST /dcode/threads/{thread_id}/models` endpoint validates catalog requests, verifies the thread workspace, and discovers the catalog in the server's saved model environment; it applies workspace profile overrides only for the main purpose. `ModelCatalog` carries only strict presentation and readiness data: scalar whitelisted profile fields with override provenance, provider readiness and labels without credential values, allowed-model policy, and the retained current spec; arbitrary profile extensions and constructor data do not cross the process boundary.
 
-`create_cli_agent` is the common server/ACP composition seam. It returns a compiled graph and `CompositeBackend`, composing model, persistence, tools, memory, skills, backend, approval, hooks, compaction, subagents, and extensions. An explicit filesystem-tool allowlist is propagated to synchronous subagents, so delegation cannot bypass it. Graph construction enforces the model allow policy for main, Auto-classifier, rubric, and subagent model strings; recognized provider models have SDK retries disabled so dcode owns retries, while a missing subagent credential defers that subagent instead of aborting startup.
+When connected to a server, the app delegates main and auxiliary picker catalog loading to `RemoteAgent.aget_model_catalog()` with the current thread, while the auxiliary path explicitly uses `purpose="auxiliary"`; local discovery is retained only as a disconnected bootstrap fallback. A server-backed `ModelSelectorScreen` renders catalog-supplied policy, profiles, readiness, and installation metadata while keeping local preferences, and it avoids local provider discovery and inference: unknown explicit providers remain unknown and ambiguous IDs are deferred to inference-host resolution. See [configuration layering](/openwiki/concepts/config-layering.md).
 
-The server creates built-in tools, optionally adds web search, and loads MCP tools with project context and trust. MCP discovery uses throwaway sessions, while the process-wide manager opens real sessions lazily for invocation. Only explicitly read-only MCP tools are exposed to criteria/grading context. `mcp.tool_timeout` resolves managed configuration, environment, user TOML, then a 120-second default; it accepts finite values from 1 through 900 seconds and falls through invalid higher-precedence values. When MCP tools exist, deadline middleware sits inside server hooks: timeouts return a named error warning that remote work may continue and a retry may duplicate work, while tool exceptions and cancellation are preserved and recognized re-authentication failures are translated.
+## Server-owned offload and handoff
 
-Hooks cross a strict typed projection boundary. Event-specific wire payloads are validated, post-tool results are JSON-projected, and `SubagentStop` requires an agent transcript; unsupported events or notification types are rejected. This is an execution integration boundary, not a Textual rendering protocol.
+Offload compacts a persisted thread without turning compaction into a client-side graph mutation. The client generates one opaque operation ID, ensures/binds the workspace and live thread, and repeatedly posts context plus the map of accumulated hook responses. A server round either completes or returns one typed hook interrupt. It does not retain a suspended coroutine: it re-executes from the checkpoint on the next round and replays prior deterministic answers. The client bounds distinct hook fulfillments at 32 and, if cancelled, calls the cancellation route and waits for the server's terminal `cancelled` or `finished` acknowledgement before propagating cancellation.
 
-## QuickJS subagent fan-out is a client display feature
+The server serializes an offload per thread and refuses active, interrupted, unregistered, or pending-work threads. It reads a checkpoint, runs the shared server runtime's offload operation in a dedicated execution namespace, then verifies that the checkpoint did not advance before committing. The commit allowlists only `OffloadStateUpdate` channels—never `messages`—and couples drained cost records to state settlement. A handoff instead preserves the source conversation, saves cost and a recovery transcript, and returns its summary for a new thread.
 
-A top-level `task()` called by JavaScript inside `js_eval` dispatches a subagent within one `js_eval` tool call, so that fan-out is not visible in the ordinary message stream. The QuickJS bridge emits lifecycle payloads on the custom stream. `TextualUIAdapter` admits only dictionary payloads whose type is `subagent` from the main-agent namespace; it ignores nested subagent namespaces and unrelated or malformed custom events. The app forwards accepted events on its Textual event loop to `SubagentPanel`.
+An archive write happens after the summary reservation and is linked back into checkpoint state. If a write failure may already have advanced the checkpoint, cost remains claimed to avoid double charging and the operation reports an indeterminate result; if the checkpoint is unchanged, costs are rolled back. Thus 409 means no offload state was committed, 503 means no runtime was available, and a 500 indeterminate-write response must be surfaced as actionable rather than blindly retried.
 
 ```mermaid
 sequenceDiagram
-    participant Server as Server graph and QuickJS bridge
-    participant Stream as Custom stream
-    participant Adapter as TextualUIAdapter
-    participant Panel as SubagentPanel
-    Server->>Stream: main namespace lifecycle event
-    Stream->>Adapter: custom payload
-    Adapter->>Adapter: accept subagent main namespace only
-    Adapter->>Panel: start complete or error event
-    Panel->>Panel: group records by js_eval phase
-    Panel->>Panel: render local live status
+    participant Client as RemoteAgent
+    participant API as offload route
+    participant Graph as thread checkpoint
+    participant Hooks as client hooks
+    Client->>API: operation ID context and replies
+    API->>Graph: verify idle and read checkpoint
+    API->>API: execute offload in operation namespace
+    alt hook needed
+        API-->>Client: hook interrupt
+        Client->>Hooks: fulfill invocation
+        Client->>API: same operation ID plus reply map
+    else complete
+        API->>Graph: verify checkpoint and commit allowed update
+        API-->>Client: typed result
+    end
 ```
 
-*This path reports execution already occurring on the server. The panel owns no graph, task dispatch, checkpoint, or subagent persistence.*
+*Offload retries replay a deterministic operation against the same checkpoint; only a validated, quiescent thread can receive the final update.*
 
-The panel is hidden until the first start event and groups records by `eval_id`, one phase per `js_eval` fan-out. It preserves arrival order, follows the active phase until the user navigates, and supports mouse or `Ctrl+T` collapse plus keyboard phase navigation. It ticks while work is running, displays frozen durations once terminal, and retains the user’s expand/collapse choice across a turn reset. A duplicate start marks a record replayed so final duration is measured locally across attempts; duplicate terminal events do not overwrite a finished record. A terminal error without its start is surfaced as a synthetic row, but a completion without its start is ignored because it has no reliable row label.
+## Hooks v2: client policy, server lifecycle position
 
-The custom stream is not trusted display text. Descriptions, types, labels, and errors can originate in LLM-authored JavaScript executed in the sandbox. The panel defensively validates fields, strips control, escape, and bidi characters, flattens labels to one line, bounds their length, and renders through `Content.styled` or `Static` with `markup=False`. Thus embedded Textual markup, terminal escapes, and extra display rows cannot control rendering or panel state. If a turn is interrupted before the bridge emits a terminal event, the app marks remaining rows cancelled and freezes their elapsed time; the next turn clears all prior fan-out state.
+A `HooksRuntime` freezes one client session's validated snapshot, transcript materialization, hook engine, trust decision, presenter, and fulfillment ledger; it exposes the configured server event names and prevents execution of loaded project hooks when its frozen workspace is not trusted. Hooks v2 merges trusted project, user, and plugin configuration in precedence/reduction order, computes a canonical snapshot ID, and excludes project configuration unless workspace trust permits it.
 
-## Cost display and acknowledgement
+The client supplies the snapshot ID and enabled server event names as run context. `ServerHooksMiddleware` decides whether a graph-safe lifecycle boundary should interrupt; the client validates, deduplicates, and executes the corresponding local handler, then resumes with a typed decision. Server hook middleware checkpoints a session gate and refuses a resume whose hook snapshot or enabled-event set changed during the active turn; events are inactive unless context supplies both a snapshot ID and an enabled event list.
 
-The graph/checkpoint remains authoritative for cumulative thread cost. The Textual client may display request-keyed provisional stream cost while a checkpoint lags, especially for nested subagent work, but an authoritative streamed or restored total replaces that display contribution. Totals naming an inactive thread are discarded. State retrieval and cost reconciliation remain separate because cost also combines graph-checkpoint accounting with best-effort separately persisted side-question cost; an unsettled graph result is marked cached so provisional main-task spend can remain visible.
+Server-owned hook invocations cross LangGraph as a typed `hook_invocation` interrupt, and the client validates the runtime snapshot, deduplicates execution by snapshot and invocation ID, then returns a typed resume response whose invocation and snapshot are revalidated by the server. `PreToolUse` can deny, explicitly allow, ask through HITL, add context, or rewrite a local execute command before tools run; explicit per-call outcomes prevent duplicate approval prompts, while post-tool events are deferred until committed results reach the next model boundary and pending records are then removed.
 
-On an authoritative crossing of a positive configured threshold, the app shows a `SessionCostWarningScreen` once per thread. The modal is deliberately persistent against mouse clicks, uses plain-text `Static` widgets, and can be acknowledged with Enter or Escape. Its acknowledgement only dismisses the warning: it neither changes session state nor cancels a running agent. At exactly the threshold there is no warning; a zero threshold disables the feature. A new thread usage reset makes a later crossing eligible again.
+The Textual and headless clients both construct a HooksManager, apply its snapshot context, and fulfill server hook interrupts; headless uses explicit-only project-hook trust so persisted interactive trust cannot authorize repository commands in CI. Focused server lifecycle tests verify that private hook state cannot leak from one or parallel subagents into the parent and that a pre-tool deny remains effective through a real graph checkpoint/resume round trip.
 
-## System prompt composition regression coverage
+## Terminal status and ACP
 
-`system_prompt.md` supplies templated base guidance rather than the entire first model message. The smoke test invokes a real `create_cli_agent` composition with a fake model and captures the first `SystemMessage`, so the snapshot includes middleware-injected local context, memory, and skills as well as the base template. It fixes cwd, model identity, local-context output, generated roots, and redacts machine-specific paths before comparing interactive and headless golden files.
+The Program Status implementation validates OSC 7501 record combinations and encodes sanitized, base64 text; its reporter suppresses duplicate reports, never lets cosmetic output failures raise, and normally clears reported records at interpreter exit. Interactive `DeepAgentsApp` reports status through `AgentStatusTracker`, whose blocker state takes precedence over working and previous outcomes and whose close clears terminal records; headless starts as working and retains a final done or error report rather than clearing it at exit.
 
-A second parameterized test verifies behavior rather than only byte-for-byte snapshots: memory content and credential-safety guidance remain available in all combinations of interactive and memory-auto-save modes; headless prompts omit unreachable user-question guidance and instead require reporting blockers without inventing identifiers or permissions. Update the snapshots intentionally only after reviewing changes to base instructions and middleware composition.
+ACP is an in-process graph adapter that persists Auto approval-mode state per session, injects trusted prompt metadata into the final human message, and supplies an Auto `CLIContextSchema` for every streamed graph request. It uses the graph store/checkpointer for its own ACP session lifecycle rather than a `RemoteAgent` or Textual presentation stack. See [ACP integration](/openwiki/integrations/acp.md), [MCP integration](/openwiki/integrations/mcp.md), and [run a dcode session](/openwiki/workflows/run-dcode-session.md).
 
-## Focused tests and safe changes
+## Change and test guidance
 
-The important boundary tests are deliberately layered:
-
-- `test_subagent_stream.py` protects the main-namespace custom-stream filter; `test_subagent_panel.py` exercises phase selection, reset and cancellation behavior, replay timing, narrow rendering, and escape/newline sanitization using Textual’s pilot.
-- `test_session_cost.py` verifies the warning copy remains visible after a click; app tests cover strict threshold crossing, once-per-thread behavior, reset eligibility, and dismissal without cancelling active work.
-- `smoke_tests/test_system_prompt.py` snapshots composed interactive/headless system messages and tests interaction and memory-mode invariants.
-- Server, remote-client, agent, configuration, MCP middleware, and hook tests protect the execution/persistence boundaries described above.
-
-When changing this area, keep the ownership split explicit: server graph construction, workspace policy, task lifecycle, checkpoints, and durable accounting remain server-side; the Textual adapter and widgets filter, sanitize, and render stream observations. Do not infer graph ownership or persistence from the fan-out panel, and do not make a UI display state authoritative over server totals or bindings. See [Cost and sessions](/openwiki/operations/cost-and-sessions.md), [Testing guide](/openwiki/testing/testing-guide.md), and [Run a dcode session](/openwiki/workflows/run-dcode-session.md) for related operational guidance.
+- Keep the server as the sole owner of provider construction, workspace policy resolution, runtime resources, checkpoints, and offload commits. A client may render metadata and execute trusted local hooks, but must not recreate server policy locally.
+- Preserve early model readiness separately from full graph/MCP readiness. Do not make the TUI rediscover MCP, and do not expose raw startup or third-party error text through the status endpoint.
+- Treat workspace claims as untrusted input. Preserve per-thread binding, drift refusal, cache keys that distinguish policy from runtime settings, and process-wide sandbox/tracing compatibility checks.
+- Preserve offload's quiescence checks, checkpoint comparison, state-channel allowlist, cost settlement, deterministic hook replay, and cancellation acknowledgement. Retrying an indeterminate write can double-apply semantic work.
+- Test boundary failures, not only happy paths: server port/health/startup-marker handling, model request validation and preserved selection on failure, workspace conflict/policy drift, catalog environment isolation and profile filtering, offload conflicts and cancellation, and headless explicit hook trust.

@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
-from acp import text_block, update_agent_message
 from acp.exceptions import RequestError
 from acp.interfaces import Client
 from acp.schema import (
@@ -137,7 +136,10 @@ async def test_acp_agent_prompt_streams_text() -> None:
         if entry["type"] != "session_update":
             continue
         update = entry["update"]
-        if update == update_agent_message(text_block("Hello!")):
+        if update == AgentMessageChunk(
+            session_update="agent_message_chunk",
+            content=TextContentBlock(type="text", text="Hello!"),
+        ):
             texts.append("Hello!")
     assert texts == ["Hello!"]
 
@@ -224,6 +226,21 @@ def _streaming_server(chunks: list[tuple[tuple[str, ...], Any]]) -> tuple[Any, F
     client = FakeACPClient()
     agent.on_connect(client)  # type: ignore[arg-type]
     return agent, client
+
+
+async def test_acp_agent_prompt_hides_local_context() -> None:
+    agent, client = _streaming_server(
+        [
+            (
+                (),
+                HumanMessage(content="internal", additional_kwargs={"lc_source": "local_context"}),
+            ),
+            ((), AIMessageChunk(content="visible")),
+        ]
+    )
+    session = await agent.new_session(cwd="/tmp", mcp_servers=[])
+    await agent.prompt([TextContentBlock(type="text", text="Hi")], session_id=session.session_id)
+    assert [event["update"].content.text for event in client.events] == ["visible"]
 
 
 async def test_acp_agent_prompt_keeps_whitespace_between_reasoning_deltas() -> None:
@@ -592,6 +609,11 @@ async def test_acp_agent_load_session_replays_compacted_messages() -> None:
         {
             "messages": [
                 HumanMessage(content="old", id="old-user"),
+                HumanMessage(
+                    content="internal context",
+                    id="local-context",
+                    additional_kwargs={"lc_source": "local_context"},
+                ),
                 AIMessage(content="old reply", id="old-agent"),
             ]
         },
@@ -602,6 +624,7 @@ async def test_acp_agent_load_session_replays_compacted_messages() -> None:
         {
             "messages": [
                 RemoveMessage(id="old-user"),
+                RemoveMessage(id="local-context"),
                 RemoveMessage(id="old-agent"),
                 HumanMessage(content="new", id="new-user"),
             ]
@@ -1058,8 +1081,10 @@ async def test_acp_agent_hitl_approve_always_execute_auto_approves_next_time() -
     assert len(permission_requests) == 1
     assert permission_requests[0]["tool_call"].title.startswith("Execute:")
 
-    assert session.session_id in agent._allowed_command_types
-    assert ("execute", "python -m pytest") in agent._allowed_command_types[session.session_id]
+    assert session.session_id in agent._allowed_execute_commands
+    assert permission_requests[0]["options"][-1].name == (
+        "Always allow this exact command in this session"
+    )
 
     client.events = []
     state = type("S", (), {"next": ("x",), "interrupts": []})()
@@ -1223,7 +1248,10 @@ async def test_acp_agent_nested_agent_tool_call_returns_final_text() -> None:
     assert resp.stop_reason == "end_turn"
 
     assert any(
-        e["update"] == update_agent_message(text_block("blue"))
+        e["update"]
+        == AgentMessageChunk(
+            session_update="agent_message_chunk", content=TextContentBlock(type="text", text="blue")
+        )
         for e in client.events
         if e["type"] == "session_update"
     )
@@ -1246,7 +1274,11 @@ async def test_acp_agent_with_prebuilt_langchain_agent_end_to_end() -> None:
     assert resp.stop_reason == "end_turn"
 
     assert any(
-        e["update"] == update_agent_message(text_block("Hello!"))
+        e["update"]
+        == AgentMessageChunk(
+            session_update="agent_message_chunk",
+            content=TextContentBlock(type="text", text="Hello!"),
+        )
         for e in client.events
         if e["type"] == "session_update"
     )
@@ -1538,7 +1570,11 @@ async def test_acp_agent_hitl_waits_for_interrupt_checkpoint() -> None:
     assert len(permission_requests) == 1
     assert permission_requests[0]["tool_call"].title == "Write `/tmp/test.txt`"
     assert any(
-        e["update"] == update_agent_message(text_block("File written successfully"))
+        e["update"]
+        == AgentMessageChunk(
+            session_update="agent_message_chunk",
+            content=TextContentBlock(type="text", text="File written successfully"),
+        )
         for e in client.events
         if e["type"] == "session_update"
     )

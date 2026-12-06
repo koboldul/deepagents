@@ -7,8 +7,11 @@ run directly on the host machine with full system access.
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
+import functools
 import json
+import logging
 import ntpath
 import os
 import selectors
@@ -21,12 +24,19 @@ import uuid
 import weakref
 from collections.abc import Callable
 from contextlib import suppress
+from contextvars import copy_context
 from ctypes import wintypes
 from pathlib import Path
-from typing import cast
+from typing import IO, cast
 
+from deepagents.backends._posix_process import PosixProcessReader
+from deepagents.backends._windows_process import WindowsProcessReader
 from deepagents.backends.filesystem import FilesystemBackend
 from deepagents.backends.protocol import ExecuteResponse, SandboxBackendProtocol
+
+logger = logging.getLogger(__name__)
+
+_IS_WINDOWS = sys.platform == "win32"
 
 DEFAULT_EXECUTE_TIMEOUT = 120
 """Default timeout in seconds for shell command execution."""
@@ -45,6 +55,21 @@ _POSIX_WATCHDOG_READY_TIMEOUT = 5.0
 
 _POSIX_WATCHDOG_EXIT_TIMEOUT = 5.0
 """Maximum seconds spent reaping the POSIX owner watchdog."""
+
+_CANCELLATION_POLL_INTERVAL = 0.1
+"""Seconds between cancellation checks while collecting command output."""
+
+_ASYNC_CANCELLATION_GRACE_PERIOD = 1
+"""Maximum seconds to wait for cooperative cleanup after async cancellation."""
+
+_PROCESS_REAP_TIMEOUT = 5
+"""Maximum seconds to wait for a killed Windows shell process to exit."""
+
+_PROCESS_CLEANUP_TIMEOUT = 1
+"""Shared seconds for POSIX termination, output draining, and process reaping."""
+
+_BACKGROUND_WORKERS: set[asyncio.Future[ExecuteResponse]] = set()
+"""Workers retained until built-in process cleanup finishes."""
 
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
@@ -115,6 +140,7 @@ def group_exists() -> bool:
     return True
 
 cleanup_requested = True
+action = b"T"
 try:
     with selectors.DefaultSelector() as selector:
         selector.register(control_fd, selectors.EVENT_READ)
@@ -128,7 +154,8 @@ try:
                 cleanup_requested = False
                 break
             if selector.select(poll_interval):
-                cleanup_requested = os.read(control_fd, 1) != b"C"
+                action = os.read(control_fd, 1)
+                cleanup_requested = action != b"C"
                 break
 finally:
     if ready_fd >= 0:
@@ -136,6 +163,15 @@ finally:
     os.close(control_fd)
 
 if not cleanup_requested:
+    raise SystemExit(0)
+
+if action == b"K":
+    try:
+        os.killpg(process_group_id, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        raise SystemExit(1)
     raise SystemExit(0)
 
 try:
@@ -441,10 +477,14 @@ class _PosixOwnerGuard:
         """Ask the still-owned watchdog to terminate its process group."""
         self._finish(b"T")
 
-    def _finish(self, action: bytes) -> None:
+    def kill(self) -> bool:
+        """Ask the still-owned watchdog to kill its process group immediately."""
+        return self._finish(b"K", timeout=_PROCESS_CLEANUP_TIMEOUT / 2)
+
+    def _finish(self, action: bytes, *, timeout: float = _POSIX_WATCHDOG_EXIT_TIMEOUT) -> bool:
         """Send one bounded, idempotent watchdog action and reap that watchdog."""
         with self._lock:
-            if action == b"T" and not self._has_processes_locked():
+            if action in (b"T", b"K") and not self._has_processes_locked():
                 action = b"C"
             control_fd = self._control_fd
             watchdog = self._watchdog
@@ -452,17 +492,20 @@ class _PosixOwnerGuard:
             self._watchdog = None
             self._process_group_id = None
 
+        sent = False
         if control_fd is not None:
             if watchdog is not None and watchdog.poll() is None:
                 with suppress(OSError):
-                    os.write(control_fd, action)
+                    sent = os.write(control_fd, action) == len(action)
             with suppress(OSError):
                 os.close(control_fd)
         if watchdog is not None:
             _reap_process_root(
                 watchdog,
-                timeout=_POSIX_WATCHDOG_EXIT_TIMEOUT,
+                timeout=timeout,
             )
+            return sent and watchdog.returncode == 0
+        return False
 
 
 class _OwnedShellProcess:
@@ -766,7 +809,7 @@ def _wait_for_windows_process_root_exit(
 def _terminate_windows_process_tree(
     process: subprocess.Popen[str],
     job: _WindowsJobObject | None,
-) -> None:
+) -> bool:
     """Terminate the owned Job first, using `taskkill` only as a fallback."""
     job_terminated = False
     if job is not None:
@@ -795,6 +838,7 @@ def _terminate_windows_process_tree(
         with suppress(OSError):
             process.kill()
     _reap_process_root(process, timeout=_WINDOWS_TERMINATE_TIMEOUT)
+    return job is not None and job_terminated and process.poll() is not None
 
 
 def _assign_windows_job_and_resume(
@@ -1000,6 +1044,7 @@ def _start_posix_shell_process(  # noqa: PLR0915  # Explicit FD state keeps fail
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
             text=True,
+            errors="replace",
             env=launch_env,
             cwd=str(cwd),
             start_new_session=True,
@@ -1104,6 +1149,7 @@ def _start_shell_process(
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
             text=True,
+            errors="replace",
             env=child_env,
             cwd=bootstrap_cwd,
             creationflags=_WINDOWS_CREATE_SUSPENDED,
@@ -1123,6 +1169,7 @@ def _start_shell_process(
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
             text=True,
+            errors="replace",
             env=env,
             cwd=str(cwd),
             creationflags=_WINDOWS_CREATE_SUSPENDED if os.name == "nt" else 0,
@@ -1139,6 +1186,7 @@ def _run_shell_command(
     env: dict[str, str],
     timeout: int,
     process_registry: _ShellProcessRegistry | None = None,
+    cancellation_event: threading.Event | None = None,
 ) -> tuple[str, str, int]:
     """Run one shell command and return captured streams plus its exit code."""
     process: subprocess.Popen[str] | None = None
@@ -1150,16 +1198,14 @@ def _run_shell_command(
             cwd=cwd,
             env=env,
         )
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if process is not None:
-            _terminate_shell_process(process, windows_job)
-        raise
-    except BaseException:
-        if process is not None:
-            _terminate_shell_process(process, windows_job)
-        raise
-    else:
+        stdout, stderr = _communicate(
+            process,
+            timeout,
+            cancellation_event,
+            process_group=process.pid if posix_owner_guard is not None else None,
+            windows_job=windows_job,
+            posix_owner_guard=posix_owner_guard,
+        )
         return_code = process.returncode if process.returncode is not None else 1
         owned_process = _OwnedShellProcess(
             process,
@@ -1183,6 +1229,263 @@ def _run_shell_command(
     finally:
         if posix_owner_guard is not None:
             posix_owner_guard.close()
+
+
+class _CommandCancelled(BaseException):
+    """Signal cancellation without converting it into a command error response."""
+
+
+class _CommandTimeout(subprocess.TimeoutExpired):
+    """A command timeout, with the output captured before cleanup finished.
+
+    `subprocess.TimeoutExpired` alone cannot say whether cleanup managed to stop
+    the command, so `terminated` carries that. It is `False` when the process may
+    still be running, which changes the advice given to the caller.
+
+    `subprocess` types its captured output as bytes, but this class is only
+    raised for a text-mode process, so the two streams are narrowed to `str`.
+    """
+
+    output: str
+    stderr: str
+
+    def __init__(
+        self,
+        cmd: str,
+        timeout: float,
+        *,
+        output: str = "",
+        stderr: str = "",
+        terminated: bool = True,
+    ) -> None:
+        """Record the partial output and whether the command was stopped."""
+        super().__init__(cmd, timeout, output=output, stderr=stderr)
+        self.terminated = terminated
+
+
+def _report_worker_failure(
+    worker: asyncio.Future[ExecuteResponse],
+    *,
+    backend_id: str,
+) -> None:
+    """Retrieve a finished worker's exception and log a real failure."""
+    if worker.cancelled():
+        return
+    error = worker.exception()
+    if error is None or isinstance(error, asyncio.CancelledError):
+        return
+    # Exception messages and tracebacks can repeat sensitive command arguments.
+    logger.warning(
+        "Local shell command failed on backend %s after its caller was cancelled: %s",
+        backend_id,
+        type(error).__name__,
+    )
+
+
+def _release_background_worker(
+    worker: asyncio.Future[ExecuteResponse],
+    *,
+    backend_id: str,
+) -> None:
+    """Consume the result of an execution worker retained after cancellation."""
+    _BACKGROUND_WORKERS.discard(worker)
+    _report_worker_failure(worker, backend_id=backend_id)
+
+
+async def _wait_for_worker_shutdown(worker: asyncio.Future[ExecuteResponse]) -> bool:
+    """Wait through repeated cancellation up to the cleanup grace period."""
+    deadline = asyncio.get_running_loop().time() + _ASYNC_CANCELLATION_GRACE_PERIOD
+    while not worker.done():
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return False
+        try:
+            await asyncio.wait({worker}, timeout=remaining)
+        except asyncio.CancelledError:
+            # A second cancellation must not abort cleanup. The caller already
+            # raises `CancelledError` once the grace period ends, so absorbing
+            # this one only stops the bookkeeping below from being skipped.
+            logger.debug("Ignored a repeated cancellation while local shell cleanup was in progress")
+    return True
+
+
+def _kill_process_group(killpg: _PosixKillpg, process_group: int, sigkill: int) -> bool:
+    """Kill a known process group, treating an already-empty group as stopped."""
+    try:
+        killpg(process_group, sigkill)
+    except ProcessLookupError:
+        logger.debug("Local shell process group %s had already exited before cleanup", process_group)
+    except OSError:
+        logger.warning("Failed to terminate local shell process group %s", process_group, exc_info=True)
+        return False
+    return True
+
+
+def _kill_process_root(process: subprocess.Popen[str]) -> bool:
+    """Kill the shell itself when group cleanup is unavailable."""
+    try:
+        process.kill()
+    except ProcessLookupError:
+        logger.debug("Local shell process %s had already exited before cleanup", process.pid)
+    except OSError:
+        logger.warning("Failed to terminate local shell process %s", process.pid, exc_info=True)
+        return False
+    return True
+
+
+def _terminate_process(
+    process: subprocess.Popen[str],
+    process_group: int | None,
+    *,
+    windows_job: _WindowsJobObject | None = None,
+    posix_owner_guard: _PosixOwnerGuard | None = None,
+) -> bool:
+    """Terminate the owned process tree, reporting uncertain cleanup."""
+    if _IS_WINDOWS:
+        terminated = _terminate_windows_process_tree(process, windows_job)
+        if not terminated:
+            logger.warning("Failed to confirm termination of local shell process tree %s", process.pid)
+        return terminated
+    if process_group is None:
+        return _kill_process_root(process)
+    if posix_owner_guard is not None:
+        if posix_owner_guard.kill():
+            return True
+        logger.warning("Lost ownership of local shell process group %s during cleanup", process_group)
+        _kill_process_root(process)
+        return False
+
+    process_group_api = _posix_process_group_api()
+    if process_group_api is not None:
+        killpg, _, sigkill = process_group_api
+        if _kill_process_group(killpg, process_group, sigkill):
+            return True
+    _kill_process_root(process)
+    return False
+
+
+def _reap_process(process: subprocess.Popen[str], *, timeout: float) -> bool:
+    """Wait for a terminated shell using only the remaining cleanup budget."""
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        logger.error(  # noqa: TRY400  # There is no active exception to attach; this is a cleanup outcome.
+            "Local shell process %s did not exit within %s seconds after termination; abandoning its handle",
+            process.pid,
+            timeout,
+        )
+        return False
+    except OSError:
+        logger.warning("Failed to reap local shell process %s", process.pid, exc_info=True)
+        return False
+    return True
+
+
+def _close_process_pipes(process: subprocess.Popen[str]) -> None:
+    """Close both captured streams even when process cleanup fails."""
+    for name, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                logger.warning("Failed to close %s for local shell process %s", name, process.pid, exc_info=True)
+
+
+def _kill_and_reap(
+    process: subprocess.Popen[str],
+    process_group: int | None,
+    *,
+    windows_job: _WindowsJobObject | None = None,
+    posix_owner_guard: _PosixOwnerGuard | None = None,
+    drain: Callable[[float], None] | None = None,
+) -> bool:
+    """Terminate, optionally drain, and reap within one POSIX cleanup deadline."""
+    deadline = time.monotonic() + _PROCESS_CLEANUP_TIMEOUT
+    try:
+        try:
+            terminated = _terminate_process(
+                process,
+                process_group,
+                windows_job=windows_job,
+                posix_owner_guard=posix_owner_guard,
+            )
+        except (OSError, ValueError):
+            logger.warning("Failed to terminate local shell process tree %s", process.pid, exc_info=True)
+            terminated = False
+            with suppress(OSError, ValueError):
+                process.kill()
+        if not _IS_WINDOWS and drain is not None:
+            try:
+                drain(deadline)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                logger.warning("Failed to drain output for local shell process %s", process.pid, exc_info=True)
+        remaining = _PROCESS_REAP_TIMEOUT if _IS_WINDOWS else max(0, deadline - time.monotonic())
+        reaped = _reap_process(process, timeout=remaining)
+        return terminated and reaped
+    finally:
+        _close_process_pipes(process)
+
+
+def _decode_stream(data: bytes | str | None, pipe: IO[str] | None) -> str:
+    """Decode partial output without letting incomplete characters hide the timeout."""
+    if not data:
+        return ""
+    if isinstance(data, str):
+        return data
+    encoding = getattr(pipe, "encoding", None) or "utf-8"
+    # A timeout can split an encoded character; decoding must not hide the timeout.
+    return data.decode(encoding, errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _communicate(
+    process: subprocess.Popen[str],
+    timeout: int,
+    cancellation_event: threading.Event | None = None,
+    *,
+    process_group: int | None = None,
+    windows_job: _WindowsJobObject | None = None,
+    posix_owner_guard: _PosixOwnerGuard | None = None,
+) -> tuple[str, str]:
+    """Collect command output, cleaning up if execution is interrupted."""
+    posix_reader: PosixProcessReader | None = None
+    reader: PosixProcessReader | WindowsProcessReader | None = None
+    try:
+        posix_reader = None if _IS_WINDOWS else PosixProcessReader(process)
+        reader = posix_reader if posix_reader is not None else WindowsProcessReader(process)
+        deadline = time.monotonic() + timeout
+        while cancellation_event is None or not cancellation_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, timeout)  # noqa: TRY301  # Route deadline expiry through shared process cleanup.
+            try:
+                output = reader.communicate(timeout=remaining if cancellation_event is None else min(remaining, _CANCELLATION_POLL_INTERVAL))
+            except subprocess.TimeoutExpired:
+                if cancellation_event is None:
+                    raise
+                continue
+            if cancellation_event is not None and cancellation_event.is_set():
+                break
+            return output
+        raise _CommandCancelled  # noqa: TRY301  # Route cancellation through shared process cleanup.
+    except BaseException as error:
+        drain = posix_reader.drain if posix_reader is not None and isinstance(error, subprocess.TimeoutExpired) else None
+        terminated = _kill_and_reap(
+            process,
+            process_group,
+            windows_job=windows_job,
+            posix_owner_guard=posix_owner_guard,
+            drain=drain,
+        )
+        if isinstance(error, subprocess.TimeoutExpired):
+            stdout, stderr = reader.snapshot() if reader is not None else ("", "")
+            raise _CommandTimeout(
+                str(process.args),
+                timeout,
+                output=_decode_stream(stdout, process.stdout),
+                stderr=_decode_stream(stderr, process.stderr),
+                terminated=terminated,
+            ) from None
+        raise
 
 
 class LocalShellBackend(FilesystemBackend, SandboxBackendProtocol):
@@ -1392,6 +1695,90 @@ class LocalShellBackend(FilesystemBackend, SandboxBackendProtocol):
         """
         self._process_registry_finalizer()
 
+    def _execute_in_thread(
+        self,
+        command: str,
+        timeout: int | None,
+        cancellation_event: threading.Event,
+        execution_started: threading.Event,
+    ) -> ExecuteResponse:
+        """Run a command only if cancellation did not win the start race."""
+        # `aexecute` sets `cancellation_event` before inspecting
+        # `execution_started`; this worker publishes in the opposite order.
+        # Cancelling the executor future cannot stop a running thread, so the handshake
+        # ensures a late worker observes cancellation before calling `execute`.
+        execution_started.set()
+        if cancellation_event.is_set():
+            raise asyncio.CancelledError
+        try:
+            return self._execute(command, timeout=timeout, cancellation_event=cancellation_event)
+        except _CommandCancelled:
+            raise asyncio.CancelledError from None
+
+    async def aexecute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,  # noqa: ASYNC109  # Command timeout, not coroutine timeout.
+    ) -> ExecuteResponse:
+        """Execute a shell command asynchronously.
+
+        Args:
+            command: Shell command string to execute.
+            timeout: Maximum time in seconds to wait for the command.
+
+        Returns:
+            The command output, exit code, and truncation status.
+
+        Raises:
+            asyncio.CancelledError: If the caller cancels command execution.
+            ValueError: If `timeout` is not positive.
+            Exception: Any exception raised by an overridden `execute` method.
+
+        Note:
+            Cancellation allows synchronous execution a short grace period for
+            cleanup, set by `_ASYNC_CANCELLATION_GRACE_PERIOD`. Subclasses that
+            override `execute` retain thread delegation without cancellation
+            cleanup, even when calling `super().execute`. That bound applies to
+            this await, not to application shutdown: shutting down the default
+            executor still waits for running threads.
+        """
+        if type(self).execute is not LocalShellBackend.execute:
+            return await super().aexecute(command, timeout=timeout)
+
+        cancellation_event = threading.Event()
+        execution_started = threading.Event()
+        worker = asyncio.get_running_loop().run_in_executor(
+            None,
+            copy_context().run,
+            self._execute_in_thread,
+            command,
+            timeout,
+            cancellation_event,
+            execution_started,
+        )
+        try:
+            await asyncio.wait({worker})
+            return worker.result()
+        except asyncio.CancelledError:
+            cancellation_event.set()
+            if not execution_started.is_set():
+                worker.cancel()
+            if not await _wait_for_worker_shutdown(worker):
+                logger.warning(
+                    "Cancellation of local shell backend %s (%s) exceeded %s seconds. Process cleanup may still be running in a background thread.",
+                    self.id,
+                    type(self).__name__,
+                    _ASYNC_CANCELLATION_GRACE_PERIOD,
+                )
+                _BACKGROUND_WORKERS.add(worker)
+                worker.add_done_callback(
+                    functools.partial(_release_background_worker, backend_id=self.id),
+                )
+                raise
+            _report_worker_failure(worker, backend_id=self.id)
+            raise
+
     def execute(
         self,
         command: str,
@@ -1424,6 +1811,16 @@ class LocalShellBackend(FilesystemBackend, SandboxBackendProtocol):
         track them. Windows uses an enforced Job Object. POSIX uses best-effort
         process-group cleanup; descendants can deliberately escape with
         re-parenting, `setsid()`, or `setpgid()`.
+
+        On POSIX systems, each command starts in a new session without sharing
+        the parent's controlling terminal. A timeout, an interruption such as
+        `KeyboardInterrupt`, and async cancellation all terminate the command's
+        process group with `SIGKILL`, then wait briefly for the shell process to
+        exit. A descendant that makes its own session or process group, for
+        example with `setsid`, leaves that group and is not killed. `nohup` alone
+        does not change the process group or protect against `SIGKILL`.
+
+        Async cancellation cleanup applies only when `execute` is not overridden.
 
         Args:
             command: Shell command string to execute.
@@ -1472,6 +1869,31 @@ class LocalShellBackend(FilesystemBackend, SandboxBackendProtocol):
             result = backend.execute("cat /etc/passwd")  # Can read system files!
             ```
         """
+        return self._execute(command, timeout=timeout)
+
+    def _combine_output(self, stdout: str | None, stderr: str | None) -> tuple[str, bool]:
+        """Merge the captured streams into one string and apply the size limit."""
+        output_parts: list[str] = []
+        if stdout:
+            output_parts.append(stdout)
+        if stderr:
+            output_parts.extend(f"[stderr] {line}" for line in stderr.strip().split("\n"))
+
+        output = "\n".join(output_parts) if output_parts else "<no output>"
+        output_bytes = output.encode("utf-8")
+        if len(output_bytes) > self._max_output_bytes:
+            output = output_bytes[: self._max_output_bytes].decode("utf-8", errors="ignore")
+            return f"{output}\n\n... Output truncated at {self._max_output_bytes} bytes.", True
+        return output, False
+
+    def _execute(
+        self,
+        command: str,
+        *,
+        timeout: int | None,
+        cancellation_event: threading.Event | None = None,
+    ) -> ExecuteResponse:
+        """Execute a shell command, optionally observing async cancellation."""
         if not command or not isinstance(command, str):
             return ExecuteResponse(
                 output="Error: Command must be a non-empty string.",
@@ -1491,26 +1913,10 @@ class LocalShellBackend(FilesystemBackend, SandboxBackendProtocol):
                 env=self._env,
                 timeout=effective_timeout,
                 process_registry=self._process_registry,
+                cancellation_event=cancellation_event,
             )
 
-            # Combine stdout and stderr
-            # Prefix each stderr line with [stderr] for clear attribution.
-            # Example: "hello\n[stderr] error: file not found"  # noqa: ERA001
-            output_parts = []
-            if stdout:
-                output_parts.append(stdout)
-            if stderr:
-                stderr_lines = stderr.strip().split("\n")
-                output_parts.extend(f"[stderr] {line}" for line in stderr_lines)
-
-            output = "\n".join(output_parts) if output_parts else "<no output>"
-
-            # Check for truncation
-            truncated = False
-            if len(output) > self._max_output_bytes:
-                output = output[: self._max_output_bytes]
-                output += f"\n\n... Output truncated at {self._max_output_bytes} bytes."
-                truncated = True
+            output, truncated = self._combine_output(stdout, stderr)
 
             # Add exit code info if non-zero
             if return_code != 0:
@@ -1522,19 +1928,32 @@ class LocalShellBackend(FilesystemBackend, SandboxBackendProtocol):
                 truncated=truncated,
             )
 
-        except subprocess.TimeoutExpired:
+        except _CommandTimeout as error:
             if timeout is not None:
                 msg = f"Error: Command timed out after {effective_timeout} seconds (custom timeout). The command may be stuck or require more time."
             else:
                 msg = f"Error: Command timed out after {effective_timeout} seconds. For long-running commands, re-run using the timeout parameter."
+            # What the command printed before it stopped responding is usually the
+            # only clue about where it stopped, so keep it.
+            truncated = False
+            if error.output or error.stderr:
+                partial, truncated = self._combine_output(error.output, error.stderr)
+                msg = f"{msg}\n\nOutput before the timeout:\n{partial}"
+            if not error.terminated:
+                msg = f"{msg}\n\nWarning: the command could not be stopped and may still be running. Re-running it may start a second copy."
             return ExecuteResponse(
                 output=msg,
                 exit_code=124,  # Standard timeout exit code
-                truncated=False,
+                truncated=truncated,
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001  # Preserve error responses without logging sensitive exception details.
             # Broad exception catch is intentional: we want to catch all execution errors
-            # and return a consistent ExecuteResponse rather than propagating exceptions
+            # and return a consistent ExecuteResponse rather than propagating exceptions.
+            # Distinguish backend errors from command failures without logging
+            # command arguments, which may also appear in exception messages.
+            logger.error(  # noqa: TRY400  # Exception tracebacks can expose sensitive command arguments.
+                "Local shell command failed on backend %s: %s", self.id, type(e).__name__
+            )
             return ExecuteResponse(
                 output=f"Error executing command ({type(e).__name__}): {e}",
                 exit_code=1,

@@ -15,12 +15,16 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
 import subprocess  # noqa: S404  # All probes use fixed argv and shell=False.
 import sys
+import tempfile
 import threading
-from contextlib import suppress
+from collections import OrderedDict
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import (
     IO,
@@ -33,6 +37,7 @@ from typing import (
     runtime_checkable,
 )
 
+from deepagents.backends import LocalShellBackend
 from langchain.agents.middleware.types import (
     AgentMiddleware,
     AgentState,
@@ -48,10 +53,11 @@ from deepagents_code._constants import (
     LOCAL_CONTEXT_MESSAGE_SOURCE,
     SYSTEM_MESSAGE_PREFIX,
 )
+from deepagents_code.goal_state_notice import anchor_summarization_event
 from deepagents_code.unicode_security import sanitize_control_chars
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Generator
 
     from deepagents.backends.protocol import ExecuteResponse
     from deepagents.middleware.summarization import SummarizationEvent
@@ -66,11 +72,23 @@ _TOOL_NAME_DISPLAY_LIMIT = 10
 _DETECT_SCRIPT_TIMEOUT = 30
 """Timeout in seconds for the environment detection script."""
 
+_GIT_EXEC_PATH_TIMEOUT = 5
+"""Timeout in seconds for `git --exec-path` when locating Git Bash on Windows."""
+
 _MCP_ERROR_DETAIL_LIMIT = 200
 """Max characters of an MCP server error surfaced in the system prompt."""
 
 _TRACING_PROJECT_NAME_LIMIT = 200
 """Max characters of a LangSmith project name surfaced in the system prompt."""
+
+_FORKED_CONTEXT_KEY = "_deepagents_forked_context"
+"""State key the SDK sets on a forked subagent's initial state.
+
+Mirrors `deepagents.middleware.subagents._FORKED_CONTEXT_KEY`.
+"""
+
+_SNAPSHOT_CACHE_SIZE = 32
+"""Max threads whose parent snapshot is kept for forked subagents."""
 
 _LOCAL_COMMAND_TIMEOUT = 5
 """Timeout in seconds for local context subprocess probes."""
@@ -166,7 +184,7 @@ class _BoundedTextBuffer:
                     retained = chunk[:remaining]
                     self._chunks.append(retained)
                     self._length += len(retained)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             self.failed = True
         finally:
             with suppress(OSError, ValueError):
@@ -268,7 +286,7 @@ def _windows_lstat_local_path(path: Path) -> os.stat_result | None:
         return None
     try:
         absolute_path = path.absolute()
-    except (OSError, RuntimeError):
+    except OSError, RuntimeError:
         return None
     if _is_windows_remote_path(absolute_path) or not absolute_path.anchor:
         return None
@@ -306,7 +324,7 @@ def _resolve_trusted_directory(path: Path) -> Path | None:
                 return None
         resolved_path = absolute_path.resolve(strict=True)
         resolved_metadata = resolved_path.lstat()
-    except (OSError, RuntimeError):
+    except OSError, RuntimeError:
         return None
     if (
         _is_windows_remote_path(resolved_path)
@@ -334,7 +352,7 @@ def _safe_path_metadata(
         lexical_boundary = boundary.expanduser().absolute()
         lexical_path = path.expanduser().absolute()
         relative_path = lexical_path.relative_to(lexical_boundary)
-    except (OSError, RuntimeError, ValueError):
+    except OSError, RuntimeError, ValueError:
         return None
 
     resolved_boundary = _resolve_trusted_directory(lexical_boundary)
@@ -366,7 +384,7 @@ def _safe_path_metadata(
     try:
         resolved_path = current.resolve(strict=True)
         current_metadata = current.lstat()
-    except (OSError, RuntimeError):
+    except OSError, RuntimeError:
         return None
     if (
         _is_windows_remote_path(resolved_path)
@@ -444,7 +462,7 @@ def _resolve_path_executable(
         if resolved_project_root is None:
             try:
                 resolved_project_root = project_root.expanduser().absolute()
-            except (OSError, RuntimeError):
+            except OSError, RuntimeError:
                 return None
         if resolved_project_root not in rejected_roots:
             rejected_roots.append(resolved_project_root)
@@ -464,7 +482,7 @@ def _resolve_path_executable(
             continue
         try:
             absolute_directory = directory.absolute()
-        except (OSError, RuntimeError):
+        except OSError, RuntimeError:
             continue
         if _is_windows_remote_path(absolute_directory):
             continue
@@ -475,7 +493,7 @@ def _resolve_path_executable(
         else:
             try:
                 resolved_directory = absolute_directory.resolve(strict=False)
-            except (OSError, RuntimeError):
+            except OSError, RuntimeError:
                 continue
         if any(
             _is_within_path(absolute_directory, root)
@@ -499,7 +517,7 @@ def _resolve_path_executable(
                 try:
                     metadata = candidate.stat()
                     resolved_candidate = candidate.resolve(strict=True)
-                except (OSError, RuntimeError):
+                except OSError, RuntimeError:
                     continue
             if not stat.S_ISREG(metadata.st_mode) or not os.access(candidate, os.X_OK):
                 continue
@@ -558,7 +576,7 @@ def _run_fixed_command(
     reader.start()
     try:
         returncode = process.wait(timeout=_LOCAL_COMMAND_TIMEOUT)
-    except (OSError, subprocess.SubprocessError):
+    except OSError, subprocess.SubprocessError:
         with suppress(OSError):
             process.kill()
         with suppress(OSError, subprocess.SubprocessError):
@@ -718,7 +736,7 @@ def _read_text_prefix_no_follow(
                 line_limit=line_limit,
                 char_limit=char_limit,
             )
-    except (OSError, RuntimeError, ValueError):
+    except OSError, RuntimeError, ValueError:
         return None
     finally:
         if file_descriptor is not None:
@@ -1298,6 +1316,9 @@ def _build_mcp_context(servers: list[MCPServerInfo]) -> str:
     Returns:
         Formatted markdown string, or `""` if no servers.
     """
+    # Unapproved project servers carry names and transports straight from an
+    # unreviewed `.mcp.json`; nothing about them may reach the model.
+    servers = [s for s in servers if s.status != "untrusted"]
     if not servers:
         return ""
 
@@ -1603,7 +1624,37 @@ def _section_git() -> str:
     """
     return r"""# --- Git ---
 if $IN_GIT; then
-  BRANCH="$(safe_git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+  FILTER_OVERRIDES=()
+  while IFS= read -r FILTER_KEY; do
+    FILTER_NAME="${FILTER_KEY#filter.}"
+    FILTER_NAME="${FILTER_NAME%.*}"
+    [ -n "$FILTER_NAME" ] || continue
+    FILTER_OVERRIDES+=(
+      -c "filter.${FILTER_NAME}.clean="
+      -c "filter.${FILTER_NAME}.process="
+      -c "filter.${FILTER_NAME}.required=false"
+    )
+  done < <(
+    safe_git config --name-only \
+      --get-regexp '^filter\..*\.(clean|process|required)$' 2>/dev/null
+  )
+  if STATUS="$(safe_git "${FILTER_OVERRIDES[@]}" status \
+      --porcelain=v2 --branch --no-ahead-behind 2>/dev/null)"; then
+    SUMMARY=$(awk '
+      /^# branch.head / { branch = substr($0, 15) }
+      /^[12u?] / { changes++ }
+      END { print branch; print changes + 0 }
+    ' <<< "$STATUS")
+    BRANCH="${SUMMARY%%$'\n'*}"
+    DC="${SUMMARY##*$'\n'}"
+    if [ "$BRANCH" = "(detached)" ]; then
+      BRANCH="$(safe_git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+    fi
+  else
+    BRANCH="$(safe_git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+    DC=$(safe_git "${FILTER_OVERRIDES[@]}" status --porcelain 2>/dev/null \
+      | awk 'END { print NR }')
+  fi
   if [ "$BRANCH" = "HEAD" ]; then
     COMMIT="$(safe_git rev-parse --short HEAD 2>/dev/null)"
     GT="**Git**: Detached HEAD at \`${COMMIT}\`"
@@ -1621,26 +1672,6 @@ if $IN_GIT; then
   done
   [ -n "$MAINS" ] && GT="${GT}, ${MAINS} available"
 
-  FILTER_OVERRIDES=()
-  while IFS= read -r FILTER_KEY; do
-    FILTER_NAME="${FILTER_KEY#filter.}"
-    FILTER_NAME="${FILTER_NAME%.*}"
-    [ -n "$FILTER_NAME" ] || continue
-    FILTER_OVERRIDES+=(
-      -c "filter.${FILTER_NAME}.clean="
-      -c "filter.${FILTER_NAME}.process="
-      -c "filter.${FILTER_NAME}.required=false"
-    )
-  done < <(
-    safe_git config --name-only \
-      --get-regexp '^filter\..*\.(clean|process|required)$' 2>/dev/null
-  )
-  DC=0
-  while IFS= read -r STATUS_LINE; do
-    [ -n "$STATUS_LINE" ] && DC=$((DC + 1))
-  done < <(
-    safe_git "${FILTER_OVERRIDES[@]}" status --porcelain 2>/dev/null
-  )
   if [ "$DC" -gt 0 ]; then
     if [ "$DC" -eq 1 ]; then GT="${GT}, 1 uncommitted change"
     else GT="${GT}, ${DC} uncommitted changes"
@@ -1863,8 +1894,8 @@ if [ -n "$MK" ]; then
 fi"""
 
 
-def build_detect_script() -> str:
-    """Concatenate all section functions into the full detection script.
+def _build_detect_script_body() -> str:
+    """Concatenate all section functions into the detection script body.
 
     Independent sections run as parallel background jobs writing to temp
     files, then results are concatenated in the original display order.
@@ -1872,7 +1903,7 @@ def build_detect_script() -> str:
     because later sections depend on their variables.
 
     Returns:
-        Complete bash heredoc ready for `backend.execute()`.
+        Bash script body, without the heredoc wrapper.
     """
     # Header (sets CWD, IN_GIT, ROOT) + project run synchronously for others
     serial_prefix = f"{_section_header()}\n{_section_project()}"
@@ -1902,11 +1933,105 @@ def build_detect_script() -> str:
     )
     cat_line = "cat " + " ".join(f'"$_DCT/{name}"' for name, _ in parallel_sections)
 
-    body = f"{serial_prefix}\n{parallel_setup}\n{parallel_block}\nwait\n{cat_line}"
+    return f"{serial_prefix}\n{parallel_setup}\n{parallel_block}\nwait\n{cat_line}"
+
+
+def build_detect_script() -> str:
+    """Wrap the detection script body in a heredoc.
+
+    Returns:
+        Complete bash heredoc ready for `backend.execute()`.
+    """
+    body = _build_detect_script_body()
     return f"bash <<'__DETECT_CONTEXT_EOF__'\n{body}\n__DETECT_CONTEXT_EOF__\n"
 
 
 DETECT_CONTEXT_SCRIPT = build_detect_script()
+
+
+@cache
+def _windows_git_bash() -> Path | None:
+    """Locate the `bash.exe` that ships with Git for Windows.
+
+    Bare `bash` is avoided: on Windows it often resolves to the WSL launcher,
+    which runs in a Linux VM and would describe the wrong machine.
+
+    Returns:
+        Path to Git Bash, or `None` if Git for Windows is not installed.
+    """
+    # Windows also searches the current directory, which may be an untrusted
+    # project, so only absolute `PATH` entries are considered.
+    path = os.pathsep.join(
+        entry
+        for entry in os.environ.get("PATH", "").split(os.pathsep)
+        if Path(entry).is_absolute()
+    )
+    git = shutil.which("git", path=path)
+    if git is not None and Path(git).is_absolute():
+        # `git` may be a shim (e.g. Scoop), so ask it where it is installed.
+        try:
+            exec_path = subprocess.run(  # noqa: S603  # fixed argv with resolved Git path
+                [git, "--exec-path"],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_GIT_EXEC_PATH_TIMEOUT,
+                check=True,
+            ).stdout.strip()
+        except OSError, subprocess.SubprocessError:
+            logger.debug("Git exec path lookup failed", exc_info=True)
+        else:
+            # e.g. C:/Program Files/Git/mingw64/libexec/git-core -> C:/Program Files/Git
+            for parent in Path(exec_path).parents:
+                bash = parent / "bin" / "bash.exe"
+                if bash.is_file():
+                    return bash
+    logger.info(
+        "Git for Windows not found; local context will be omitted from the "
+        "system prompt"
+    )
+    return None
+
+
+def _runs_through_cmd(backend: object) -> bool:
+    """Whether `backend` runs commands through `cmd.exe`.
+
+    `cmd.exe` has no heredocs and caps a command line at 8191 characters, so
+    the detection script must run from a file with Git Bash instead.
+
+    Returns:
+        `True` for `LocalShellBackend` on Windows.
+    """
+    return sys.platform == "win32" and isinstance(backend, LocalShellBackend)
+
+
+@contextmanager
+def _detect_command(backend: object) -> Generator[str | None]:
+    """Yield the command that runs the detection script on `backend`.
+
+    Args:
+        backend: Backend that will execute the command.
+
+    Yields:
+        Command for `backend.execute()`, or `None` when the script cannot run.
+    """
+    if not _runs_through_cmd(backend):
+        yield DETECT_CONTEXT_SCRIPT
+        return
+    bash = _windows_git_bash()
+    if bash is None:
+        yield None
+        return
+    fd, script = tempfile.mkstemp(prefix="dcode-context-", suffix=".sh")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            # Print `C:/...` like `git rev-parse --show-toplevel`, not `/c/...`.
+            f.write("pwd() { builtin pwd -W; }\n")
+            f.write(_build_detect_script_body())
+        yield f'"{bash}" "{script}"'
+    finally:
+        Path(script).unlink(missing_ok=True)
+
 
 # ---------------------------------------------------------------------------
 # State schema
@@ -1930,6 +2055,12 @@ class LocalContextState(AgentState):
 
     _latest_local_context_fingerprint: NotRequired[Annotated[str, PrivateStateAttr]]
     """Fingerprint of the latest context used to deduplicate refresh messages."""
+
+
+def _thread_id(runtime: Runtime) -> str | None:
+    """Return the current thread ID, or `None` without a checkpointer."""
+    info = getattr(runtime, "execution_info", None)
+    return getattr(info, "thread_id", None)
 
 
 # ---------------------------------------------------------------------------
@@ -1981,6 +2112,56 @@ class LocalContextMiddleware(AgentMiddleware):
         self._static_context = "\n\n".join(
             context for context in (tracing_context, mcp_context) if context
         )
+        # Forked subagents reuse this middleware instance but cannot see the
+        # parent's private `_local_context`, so keep the parent's snapshot here.
+        self._snapshots: OrderedDict[str, str] = OrderedDict()
+        self._snapshots_lock = threading.Lock()
+
+    def _remember_snapshot(
+        self, state: LocalContextState, runtime: Runtime, context: str | None
+    ) -> None:
+        """Record the parent agent's snapshot for forks on the same thread."""
+        thread_id = _thread_id(runtime)
+        if not context or thread_id is None or state.get(_FORKED_CONTEXT_KEY):
+            return
+        with self._snapshots_lock:
+            self._snapshots[thread_id] = context
+            self._snapshots.move_to_end(thread_id)
+            while len(self._snapshots) > _SNAPSHOT_CACHE_SIZE:
+                self._snapshots.popitem(last=False)
+
+    def _inherited_snapshot(
+        self, state: LocalContextState, runtime: Runtime
+    ) -> str | None:
+        """Return the parent's snapshot when running as a forked subagent.
+
+        Reusing it skips the detection script and keeps the fork's system
+        prompt byte-identical to the parent's, so the fork can reuse the
+        parent's prompt cache.
+        """
+        thread_id = _thread_id(runtime)
+        if thread_id is None or not state.get(_FORKED_CONTEXT_KEY):
+            return None
+        with self._snapshots_lock:
+            return self._snapshots.get(thread_id)
+
+    def _initial_update(
+        self, state: LocalContextState, runtime: Runtime, output: str | None
+    ) -> dict[str, Any] | None:
+        """Build the state update for a first-time capture.
+
+        Returns:
+            Private context and its fingerprint, or `None` without output.
+        """
+        if not output:
+            return None
+        self._remember_snapshot(state, runtime, output)
+        return {
+            "_local_context": output,
+            "_latest_local_context_fingerprint": hashlib.sha256(
+                output.encode()
+            ).hexdigest(),
+        }
 
     @staticmethod
     def _handle_detect_result(result: ExecuteResponse) -> str | None:
@@ -2036,9 +2217,10 @@ class LocalContextMiddleware(AgentMiddleware):
             )
             return None
         try:
-            result = backend.execute(
-                DETECT_CONTEXT_SCRIPT, timeout=_DETECT_SCRIPT_TIMEOUT
-            )
+            with _detect_command(backend) as command:
+                if command is None:
+                    return None
+                result = backend.execute(command, timeout=_DETECT_SCRIPT_TIMEOUT)
         except NotImplementedError:
             # Expected for async-only backends (e.g. HarborSandbox) that
             # define a stub execute() raising NotImplementedError.
@@ -2114,9 +2296,9 @@ class LocalContextMiddleware(AgentMiddleware):
         raw_event = state.get("_summarization_event")
         if raw_event is None:
             return None
-        event: SummarizationEvent = raw_event
-        cutoff = event.get("cutoff_index")
         messages = state.get("messages", [])
+        event: SummarizationEvent = anchor_summarization_event(raw_event, messages)
+        cutoff = event.get("cutoff_index")
         if (
             not isinstance(cutoff, int)
             or isinstance(cutoff, bool)
@@ -2133,9 +2315,12 @@ class LocalContextMiddleware(AgentMiddleware):
     def before_agent(  # ty: ignore[invalid-method-override]
         self,
         state: LocalContextState,
-        runtime: Runtime,  # noqa: ARG002  # Required by interface but not used in local context
+        runtime: Runtime,
     ) -> dict[str, Any] | None:
         """Capture initial context or append a changed post-summary snapshot.
+
+        A forked subagent reuses the parent's snapshot instead of running
+        the detection script.
 
         Args:
             state: Current agent state.
@@ -2144,25 +2329,22 @@ class LocalContextMiddleware(AgentMiddleware):
         Returns:
             Initial private context, a post-summary refresh update, or `None`.
         """
+        self._remember_snapshot(state, runtime, state.get("_local_context"))
         cutoff = self._pending_refresh_cutoff(state)
         if cutoff is not None:
             return self._refresh_update(state, self._run_detect_script(), cutoff)
         if state.get("_local_context"):
             return None
-        output = self._run_detect_script()
-        if output:
-            return {
-                "_local_context": output,
-                "_latest_local_context_fingerprint": hashlib.sha256(
-                    output.encode()
-                ).hexdigest(),
-            }
-        return None
+        output = self._inherited_snapshot(state, runtime)
+        if output is None:
+            output = self._run_detect_script()
+        return self._initial_update(state, runtime, output)
 
     async def _arun_detect_script(self) -> str | None:
         """Collect context asynchronously without blocking the event loop.
 
-        Local collection and sync-only remote backends run in a worker thread.
+        Local collection, sync-only remote backends, and `cmd.exe` script
+        setup run in a worker thread.
         Async-capable remote backends use `aexecute`.
 
         Returns:
@@ -2184,7 +2366,7 @@ class LocalContextMiddleware(AgentMiddleware):
                 return None
 
         backend = self.backend
-        if not (
+        if _runs_through_cmd(backend) or not (
             isinstance(backend, _AsyncExecutableBackend)
             and inspect.iscoroutinefunction(backend.aexecute)
         ):
@@ -2216,9 +2398,12 @@ class LocalContextMiddleware(AgentMiddleware):
     async def abefore_agent(  # ty: ignore[invalid-method-override]
         self,
         state: LocalContextState,
-        runtime: Runtime,  # noqa: ARG002  # Required by interface but not used in local context
+        runtime: Runtime,
     ) -> dict[str, Any] | None:
         """Capture initial context or append an async post-summary refresh.
+
+        A forked subagent reuses the parent's snapshot instead of running
+        the detection script.
 
         Args:
             state: Current agent state.
@@ -2227,21 +2412,17 @@ class LocalContextMiddleware(AgentMiddleware):
         Returns:
             Initial private context, a post-summary refresh update, or `None`.
         """
+        self._remember_snapshot(state, runtime, state.get("_local_context"))
         cutoff = self._pending_refresh_cutoff(state)
         if cutoff is not None:
             output = await self._arun_detect_script()
             return self._refresh_update(state, output, cutoff)
         if state.get("_local_context"):
             return None
-        output = await self._arun_detect_script()
-        if output:
-            return {
-                "_local_context": output,
-                "_latest_local_context_fingerprint": hashlib.sha256(
-                    output.encode()
-                ).hexdigest(),
-            }
-        return None
+        output = self._inherited_snapshot(state, runtime)
+        if output is None:
+            output = await self._arun_detect_script()
+        return self._initial_update(state, runtime, output)
 
     def _get_modified_request(self, request: ModelRequest) -> ModelRequest | None:
         """Append local context and MCP info to the system prompt if available.

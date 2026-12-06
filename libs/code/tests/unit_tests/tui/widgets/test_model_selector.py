@@ -1,17 +1,14 @@
 """Tests for ModelSelectorScreen."""
 
 import tomllib
-from collections.abc import Callable, Iterator
-from pathlib import Path
-from typing import ClassVar
-from unittest.mock import MagicMock
+from typing import TYPE_CHECKING, ClassVar
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Container, Vertical, VerticalScroll
 from textual.geometry import Offset
-from textual.pilot import Pilot
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
@@ -28,6 +25,12 @@ from deepagents_code.tui.widgets.model_selector import (
     MAIN_MODEL_DEFAULT_SCOPE,
     ModelSelectorScreen,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from pathlib import Path
+
+    from textual.pilot import Pilot
 
 
 @pytest.fixture(autouse=True)
@@ -374,7 +377,7 @@ class TestModelSelectorChrome:
             app.push_screen(screen)
             help_text = await self._wait_for_help_text_layout(app, pilot, screen)
 
-            assert "Ctrl+R recommended" in str(help_text.content)
+            assert "Ctrl+R all models" in str(help_text.content)
             # `content` holds the full string even when a one-row clamp clips it
             # off-screen, so the rendered `region.height` is the load-bearing
             # assertion that actually catches the regression.
@@ -384,6 +387,49 @@ class TestModelSelectorChrome:
 
 class TestRecommendedToggle:
     """Tests for the Ctrl+R recommended-only toggle in `/model`."""
+
+    async def test_recommendations_visible_by_default_and_toggle_hint_tracks_action(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Current recommendations appear first and Ctrl+R expands the catalog."""
+        from deepagents_code.model_catalog import ModelCatalog
+
+        models = ["openai:other-model", "openai:recommended-model"]
+
+        load_catalog = AsyncMock(
+            return_value=ModelCatalog(models=models, profiles={}, providers={})
+        )
+
+        monkeypatch.setattr(
+            "deepagents_code.tui.widgets.model_selector.load_recent_models", list
+        )
+        app = ModelSelectorTestApp()
+        async with app.run_test() as pilot:
+            screen = ModelSelectorScreen(
+                catalog_loader=load_catalog,
+                default_scope=MAIN_MODEL_DEFAULT_SCOPE,
+                recommended_models={"openai:recommended-model": "Recommended Model"},
+            )
+            app.push_screen(screen)
+            await pilot.pause()
+
+            info = screen.query_one("#model-selector-info", Static)
+            help_text = screen.query_one(".model-selector-help", Static)
+            assert "Showing recommended models" in str(info.content)
+            assert "Ctrl+R all models" in str(help_text.content)
+            assert set(dict(screen._filtered_models)) == set(models[1:])
+
+            await pilot.press("ctrl+r")
+            await pilot.pause()
+            assert "Showing all models" in str(info.content)
+            assert "Ctrl+R recommended" in str(help_text.content)
+            assert set(dict(screen._filtered_models)) == set(models)
+
+            await pilot.press("ctrl+r")
+            await pilot.pause()
+            assert "Showing recommended models" in str(info.content)
+            assert "Ctrl+R all models" in str(help_text.content)
+            assert set(dict(screen._filtered_models)) == set(models[1:])
 
     async def test_info_line_reflects_active_search(self) -> None:
         """Typing a filter should avoid stale recommended-only copy."""
@@ -404,6 +450,22 @@ class TestRecommendedToggle:
             assert "Showing recommended models" not in str(info.content)
 
 
+@pytest.fixture
+def single_model_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep persistence and label tests independent of provider recommendations."""
+    from deepagents_code import model_catalog
+    from deepagents_code.tui.widgets import model_selector
+
+    monkeypatch.setattr(
+        model_catalog, "get_available_models", lambda: {"anthropic": ["test-model"]}
+    )
+    monkeypatch.setattr(
+        model_selector, "_RECOMMENDED_MODELS", {"anthropic:test-model": "Test Model"}
+    )
+    monkeypatch.setattr(model_selector, "load_recent_models", list)
+
+
+@pytest.mark.usefixtures("single_model_catalog")
 class TestDefaultModelScope:
     """Tests for which stored preference Ctrl+S writes.
 
@@ -411,18 +473,6 @@ class TestDefaultModelScope:
     so a scope mix-up would let the classifier picker retarget the model the
     agent itself runs on.
     """
-
-    @staticmethod
-    def _stub_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
-        """Reduce the catalog to a single deterministic row."""
-        from deepagents_code.tui.widgets import model_selector
-
-        monkeypatch.setattr(
-            model_selector,
-            "get_available_models",
-            lambda: {"anthropic": ["claude-sonnet-5"]},
-        )
-        monkeypatch.setattr(model_selector, "load_recent_models", list)
 
     async def test_write_failure_raises_a_toast_naming_the_remedy(
         self, monkeypatch: pytest.MonkeyPatch
@@ -439,8 +489,6 @@ class TestDefaultModelScope:
         permissions that are already correct.
         """
         from deepagents_code.tui.widgets import model_selector
-
-        self._stub_catalog(monkeypatch)
 
         app = ModelSelectorTestApp()
         async with app.run_test() as pilot:
@@ -484,7 +532,6 @@ class TestDefaultModelScope:
             AUTO_CLASSIFIER_DEFAULT_SCOPE,
         )
 
-        self._stub_catalog(monkeypatch)
         monkeypatch.setattr(
             "deepagents_code.update_check.install_extra_recovery_command",
             lambda _extra: "uv tool install deepagents-code --with langchain-anthropic",
@@ -512,7 +559,7 @@ class TestDefaultModelScope:
         assert "pip install" not in notified[0]
 
     async def test_ctrl_s_clears_stored_model_with_missing_provider(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self, tmp_path: Path
     ) -> None:
         """Ctrl+S clears a stored spec even when its provider was uninstalled.
 
@@ -524,9 +571,8 @@ class TestDefaultModelScope:
             AUTO_CLASSIFIER_DEFAULT_SCOPE,
         )
 
-        self._stub_catalog(monkeypatch)
         (tmp_path / "config.toml").write_text(
-            '[models]\nauto_classifier = "anthropic:claude-sonnet-5"\n',
+            '[models]\nauto_classifier = "anthropic:test-model"\n',
             encoding="utf-8",
         )
 
@@ -550,12 +596,11 @@ class TestDefaultModelScope:
         assert "auto_classifier" not in data["models"]
 
 
+@pytest.mark.usefixtures("single_model_catalog")
 class TestNamesToggle:
     """Tests for the Ctrl+N names/raw-spec toggle in `/model`."""
 
-    async def test_names_toggle_clobbers_ctrl_s_success_message(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_names_toggle_clobbers_ctrl_s_success_message(self) -> None:
         """A pending Ctrl+S restore timer must not resurrect a stale hint.
 
         Ctrl+N and Ctrl+S both write the footer. Toggling while a success
@@ -564,15 +609,6 @@ class TestNamesToggle:
         holds because `_restore_help_text` recomputes rather than replaying a
         string captured when the message was set.
         """
-        from deepagents_code.tui.widgets import model_selector
-
-        monkeypatch.setattr(
-            model_selector,
-            "get_available_models",
-            lambda: {"anthropic": ["claude-sonnet-5"]},
-        )
-        monkeypatch.setattr(model_selector, "load_recent_models", list)
-
         app = ModelSelectorTestApp()
         async with app.run_test() as pilot:
             screen = ModelSelectorScreen(default_scope=MAIN_MODEL_DEFAULT_SCOPE)
@@ -593,18 +629,9 @@ class TestNamesToggle:
             screen._restore_help_text()
             assert "Ctrl+N names" in str(help_widget.content)
 
-    async def test_names_toggle_preserves_ctrl_s_error_message(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_names_toggle_preserves_ctrl_s_error_message(self) -> None:
         """Ctrl+N must not wipe the only notice that saving the default failed."""
         from deepagents_code.tui.widgets import model_selector
-
-        monkeypatch.setattr(
-            model_selector,
-            "get_available_models",
-            lambda: {"anthropic": ["claude-sonnet-5"]},
-        )
-        monkeypatch.setattr(model_selector, "load_recent_models", list)
 
         app = ModelSelectorTestApp()
         async with app.run_test() as pilot:
@@ -629,7 +656,7 @@ class TestNamesToggle:
 
             # Rows still flip; only the footer refresh is held back.
             assert screen._show_specs
-            assert "anthropic:claude-sonnet-5" in str(screen._option_widgets[0].content)
+            assert "anthropic:test-model" in str(screen._option_widgets[0].content)
             assert "Failed to save default" in str(help_widget.content)
 
             screen._restore_help_text()
@@ -643,10 +670,11 @@ class TestRecentModelsSection:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The Recent tag uses the compact brand, not the verbose auth label."""
+        from deepagents_code import model_catalog
         from deepagents_code.tui.widgets import model_selector
 
         monkeypatch.setattr(
-            model_selector,
+            model_catalog,
             "get_available_models",
             lambda: {"openai_codex": ["gpt-5.5"]},
         )
@@ -684,10 +712,11 @@ class TestModelSelectorAuthRouting:
     @staticmethod
     def _patch_missing_auth(monkeypatch: pytest.MonkeyPatch) -> None:
         """Force every provider to report missing (start-blocking) creds."""
+        from deepagents_code import model_catalog
         from deepagents_code.tui.widgets import model_selector
 
         monkeypatch.setattr(
-            model_selector,
+            model_catalog,
             "get_provider_auth_status",
             lambda provider: ProviderAuthStatus(
                 state=ProviderAuthState.MISSING,
@@ -874,7 +903,7 @@ class TestModelSelectorFiltering:
         from deepagents_code import model_config
 
         model_config.DEFAULT_CONFIG_PATH.write_text(
-            '[models]\nallowed = ["anthropic:claude-sonnet-5"]\n',
+            '[models]\nallowed = ["anthropic:test-model"]\n',
             encoding="utf-8",
         )
         model_config.clear_caches()
@@ -900,7 +929,7 @@ class TestModelSelectorFiltering:
         from deepagents_code import model_config
 
         model_config.DEFAULT_CONFIG_PATH.write_text(
-            '[models]\nallowed = ["anthropic:claude-sonnet-5"]\n',
+            '[models]\nallowed = ["anthropic:test-model"]\n',
             encoding="utf-8",
         )
         model_config.clear_caches()
@@ -922,7 +951,7 @@ class TestModelSelectorFiltering:
             assert "not allowed by the configured models.allowed" in content
             # Naming the permitted specs is the only way out when they are not
             # discoverable, so the empty state must carry them.
-            assert "anthropic:claude-sonnet-5" in content
+            assert "anthropic:test-model" in content
 
     def test_enter_selects_highlighted_model_not_filter_text(
         self, monkeypatch: pytest.MonkeyPatch
@@ -956,17 +985,18 @@ class TestModelSelectorCurrentModelPreselection:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A remote-only current model survives the recommended-only subset."""
+        from deepagents_code import model_catalog
         from deepagents_code.tui.widgets import model_selector
 
         monkeypatch.setattr(
-            model_selector,
+            model_catalog,
             "get_available_models",
             lambda: {"openai": ["gpt-5.6-sol"]},
         )
-        monkeypatch.setattr(model_selector, "get_model_profiles", lambda **_kwargs: {})
+        monkeypatch.setattr(model_catalog, "get_model_profiles", lambda **_kwargs: {})
         monkeypatch.setattr(model_selector, "load_recent_models", list)
         monkeypatch.setattr(
-            model_selector,
+            model_catalog,
             "get_provider_auth_status",
             lambda provider: ProviderAuthStatus(
                 state=ProviderAuthState.CONFIGURED,
@@ -1087,6 +1117,7 @@ class TestAvailabilityOrdering:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A configured provider listed last renders first when unfiltered."""
+        from deepagents_code import model_catalog
         from deepagents_code.tui.widgets import model_selector
 
         def fake_auth(provider: str) -> ProviderAuthStatus:
@@ -1097,7 +1128,7 @@ class TestAvailabilityOrdering:
             )
             return self._status(state, provider)
 
-        monkeypatch.setattr(model_selector, "get_provider_auth_status", fake_auth)
+        monkeypatch.setattr(model_catalog, "get_provider_auth_status", fake_auth)
 
         app = ModelSelectorTestApp()
         async with app.run_test() as pilot:
@@ -1139,6 +1170,7 @@ class TestAvailabilityOrdering:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A filtered search ignores availability and keeps fuzzy-score order."""
+        from deepagents_code import model_catalog
         from deepagents_code.tui.widgets import model_selector
 
         def fake_auth(provider: str) -> ProviderAuthStatus:
@@ -1149,7 +1181,7 @@ class TestAvailabilityOrdering:
             )
             return self._status(state, provider)
 
-        monkeypatch.setattr(model_selector, "get_provider_auth_status", fake_auth)
+        monkeypatch.setattr(model_catalog, "get_provider_auth_status", fake_auth)
 
         app = ModelSelectorTestApp()
         async with app.run_test() as pilot:
@@ -1183,6 +1215,7 @@ class TestAvailabilityOrdering:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Same-rank providers keep their declared order (stable sort)."""
+        from deepagents_code import model_catalog
         from deepagents_code.tui.widgets import model_selector
 
         def fake_auth(provider: str) -> ProviderAuthStatus:
@@ -1193,7 +1226,7 @@ class TestAvailabilityOrdering:
             )
             return self._status(state, provider)
 
-        monkeypatch.setattr(model_selector, "get_provider_auth_status", fake_auth)
+        monkeypatch.setattr(model_catalog, "get_provider_auth_status", fake_auth)
 
         app = ModelSelectorTestApp()
         async with app.run_test() as pilot:
@@ -1230,6 +1263,7 @@ class TestAvailabilityOrdering:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A recent entry pins to the top even when its provider is unusable."""
+        from deepagents_code import model_catalog
         from deepagents_code.tui.widgets import model_selector
 
         def fake_auth(provider: str) -> ProviderAuthStatus:
@@ -1240,7 +1274,7 @@ class TestAvailabilityOrdering:
             )
             return self._status(state, provider)
 
-        monkeypatch.setattr(model_selector, "get_provider_auth_status", fake_auth)
+        monkeypatch.setattr(model_catalog, "get_provider_auth_status", fake_auth)
 
         app = ModelSelectorTestApp()
         async with app.run_test() as pilot:
@@ -1476,16 +1510,16 @@ class TestModelSelectorInstallRouting:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Recommended models missing from an installed provider's profiles surface."""
-        from deepagents_code import config_manifest
+        from deepagents_code import config_manifest, model_catalog
         from deepagents_code.tui.widgets import model_selector
 
-        spec = "fireworks:accounts/fireworks/models/kimi-k3"
+        spec = "fireworks:accounts/fireworks/models/minimax-m3p1-flash"
         assert spec in model_selector._RECOMMENDED_MODELS
 
         # Provider is installed/discoverable but its profiles omit the curated
         # model, mirroring an upstream profile list that lags the hardcoded set.
         monkeypatch.setattr(
-            model_selector,
+            model_catalog,
             "get_available_models",
             lambda: {"fireworks": ["accounts/fireworks/models/some-other-model"]},
         )
@@ -1495,7 +1529,7 @@ class TestModelSelectorInstallRouting:
             lambda provider: provider == "fireworks",
         )
 
-        all_models, _default, _profiles, _recent, install_extras = (
+        all_models, _default, _profiles, _recent, install_extras, _catalog = (
             ModelSelectorScreen._load_model_data(
                 None, include_uninstalled=True, default_scope=MAIN_MODEL_DEFAULT_SCOPE
             )
@@ -1510,14 +1544,14 @@ class TestModelSelectorInstallRouting:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Config-listed models do not make a missing provider look installed."""
-        from deepagents_code import config_manifest
+        from deepagents_code import config_manifest, model_catalog
         from deepagents_code.tui.widgets import model_selector
 
-        spec = "baseten:moonshotai/Kimi-K3"
+        spec = "baseten:moonshotai/Kimi-K3.1-Pro"
         assert spec in model_selector._RECOMMENDED_MODELS
 
         monkeypatch.setattr(
-            model_selector,
+            model_catalog,
             "get_available_models",
             lambda: {"baseten": ["moonshotai/config-listed-model"]},
         )
@@ -1527,7 +1561,7 @@ class TestModelSelectorInstallRouting:
             lambda provider: provider != "baseten",
         )
 
-        all_models, _default, _profiles, _recent, install_extras = (
+        all_models, _default, _profiles, _recent, install_extras, _catalog = (
             ModelSelectorScreen._load_model_data(
                 None, include_uninstalled=True, default_scope=MAIN_MODEL_DEFAULT_SCOPE
             )
@@ -1540,17 +1574,17 @@ class TestModelSelectorInstallRouting:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A recommended model already in profiles surfaces exactly once."""
-        from deepagents_code import config_manifest
+        from deepagents_code import config_manifest, model_catalog
         from deepagents_code.tui.widgets import model_selector
 
-        spec = "fireworks:accounts/fireworks/models/kimi-k3"
+        spec = "fireworks:accounts/fireworks/models/minimax-m3p1-flash"
         model = spec.split(":", 1)[1]
         assert spec in model_selector._RECOMMENDED_MODELS
 
         # The provider is installed and its profiles already surface the curated
         # model, so the recommended-merge must not re-append it.
         monkeypatch.setattr(
-            model_selector,
+            model_catalog,
             "get_available_models",
             lambda: {"fireworks": [model]},
         )
@@ -1560,7 +1594,7 @@ class TestModelSelectorInstallRouting:
             lambda provider: provider == "fireworks",
         )
 
-        all_models, _default, _profiles, _recent, install_extras = (
+        all_models, _default, _profiles, _recent, install_extras, _catalog = (
             ModelSelectorScreen._load_model_data(
                 None, include_uninstalled=True, default_scope=MAIN_MODEL_DEFAULT_SCOPE
             )
@@ -1574,7 +1608,7 @@ class TestModelSelectorInstallRouting:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Every unprofiled recommended spec for one installed provider surfaces."""
-        from deepagents_code import config_manifest
+        from deepagents_code import config_manifest, model_catalog
         from deepagents_code.tui.widgets import model_selector
 
         expected = {
@@ -1589,7 +1623,7 @@ class TestModelSelectorInstallRouting:
         # Provider installed/discoverable, but its profiles list none of the
         # curated specs, so each must be added as a normal selectable row.
         monkeypatch.setattr(
-            model_selector,
+            model_catalog,
             "get_available_models",
             lambda: {"fireworks": ["accounts/fireworks/models/some-other-model"]},
         )
@@ -1599,7 +1633,7 @@ class TestModelSelectorInstallRouting:
             lambda provider: provider == "fireworks",
         )
 
-        all_models, _default, _profiles, _recent, install_extras = (
+        all_models, _default, _profiles, _recent, install_extras, _catalog = (
             ModelSelectorScreen._load_model_data(
                 None, include_uninstalled=True, default_scope=MAIN_MODEL_DEFAULT_SCOPE
             )
@@ -1613,6 +1647,7 @@ class TestModelSelectorInstallRouting:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Onboarding selections install from the launch flow before auth."""
+        from deepagents_code import model_catalog
         from deepagents_code.tui.widgets import model_selector
 
         results: list[tuple[str, str] | None] = []
@@ -1634,7 +1669,7 @@ class TestModelSelectorInstallRouting:
             lambda _provider: False,
         )
         monkeypatch.setattr(
-            model_selector,
+            model_catalog,
             "get_provider_auth_status",
             lambda _provider: pytest.fail("auth should wait until after install"),
         )
@@ -1727,7 +1762,10 @@ class TestModelSelectorInstallRouting:
 
             assert "dim" in install_widget.content.markup
 
-    async def test_navigation_preserves_install_required_dim_in_recent(self) -> None:
+    @pytest.mark.parametrize("profile_name", ["Kimi K3.1 Pro", None])
+    async def test_navigation_preserves_install_required_dim_in_recent(
+        self, profile_name: str | None
+    ) -> None:
         """The Recent-section copy of an install-required row stays dimmed too.
 
         `_move_selection` is section-agnostic, but the Recent section builds
@@ -1735,7 +1773,7 @@ class TestModelSelectorInstallRouting:
         install-required model also surfaces at the top as a recent pick, so
         cursoring onto then off that Recent row must re-dim it just the same.
         """
-        install_spec = "baseten:moonshotai/Kimi-K3"
+        install_spec = "baseten:moonshotai/Kimi-K3.1-Pro"
         app = ModelSelectorTestApp()
         async with app.run_test() as pilot:
             app.show_selector()
@@ -1752,6 +1790,15 @@ class TestModelSelectorInstallRouting:
             ]
             screen._all_models = list(screen._unfiltered_models)
             screen._filtered_models = list(screen._unfiltered_models)
+            screen._profiles = (
+                {
+                    install_spec: ModelProfileEntry(
+                        profile={"name": profile_name}, overridden_keys=frozenset()
+                    )
+                }
+                if profile_name is not None
+                else {}
+            )
             # The install-required model is also a recent pick, so it renders
             # both at the top (Recent) and in its provider group.
             screen._recent_specs = [install_spec]
@@ -1767,7 +1814,7 @@ class TestModelSelectorInstallRouting:
             # carries a dim `(Baseten)` provider tag, so a bare "dim" substring
             # search can't tell install-required dimming from the tag. The name
             # is wrapped in `[dim]...` only when install-required and unselected.
-            name_dim = "[dim]Kimi K3"
+            name_dim = "[dim]" + (profile_name or "Kimi K3.1 Pro")
             # The provider tag disambiguates the cross-provider Recent row and
             # must survive `_move_selection`'s incremental relabel — which
             # re-derives the label from the widget's persisted `show_provider`.
@@ -1795,6 +1842,7 @@ class TestModelSelectorInstallRouting:
     async def test_remote_selection_skips_local_provider_requirements(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from deepagents_code import model_catalog
         from deepagents_code.tui.widgets import model_selector
 
         results: list[tuple[str, str] | None] = []
@@ -1810,7 +1858,7 @@ class TestModelSelectorInstallRouting:
             lambda _provider: pytest.fail("local install should not be checked"),
         )
         monkeypatch.setattr(
-            model_selector,
+            model_catalog,
             "get_provider_auth_status",
             lambda _provider: pytest.fail("local credentials should not be checked"),
         )

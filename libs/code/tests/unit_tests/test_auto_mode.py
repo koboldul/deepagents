@@ -15,7 +15,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, cast
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -219,6 +219,7 @@ class _StructuredModel:
 
 class _ThinkingAnthropicModel(_StructuredModel):
     _llm_type = "anthropic-chat"
+    profile: ClassVar[dict[str, object]] = {"structured_output": True}
 
     def __init__(self, result: object) -> None:
         super().__init__(result)
@@ -1591,7 +1592,7 @@ def test_symlinked_git_candidate_is_not_trusted(tmp_path: Path) -> None:
     link = link_directory / ("git.exe" if os.name == "nt" else "git")
     try:
         link.symlink_to(trusted_git)
-    except (NotImplementedError, OSError):
+    except NotImplementedError, OSError:
         pytest.skip("platform does not permit executable symlinks")
     environment = _environment_with_path(base_environment, str(link_directory))
 
@@ -1791,7 +1792,7 @@ def test_local_git_config_symlink_is_rejected_without_target_open(
     config_path.unlink()
     try:
         config_path.symlink_to(outside)
-    except (NotImplementedError, OSError):
+    except NotImplementedError, OSError:
         pytest.skip("platform does not support file symlinks")
 
     opened: list[Path] = []
@@ -3554,7 +3555,7 @@ def test_temp_artifact_symlink_substitution_is_not_deleted(
     artifact_path.unlink()
     try:
         artifact_path.symlink_to(outside)
-    except (NotImplementedError, OSError):
+    except NotImplementedError, OSError:
         pytest.skip("platform does not support file symlinks")
 
     command = _invoke_scratch_tool(
@@ -3666,9 +3667,12 @@ async def test_temp_artifact_tool_name_collision_is_rejected(tmp_path: Path) -> 
     assert not executed
 
 
+@pytest.mark.parametrize("relative_path", [False, True])
 async def test_managed_temp_inode_alias_cannot_bypass_generic_tool_guard(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, relative_path: bool
 ) -> None:
+    if relative_path and os.name == "nt":
+        pytest.skip("Only POSIX file tools root relative paths at the filesystem root")
     worktree = tmp_path / "repo"
     worktree.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
@@ -3683,6 +3687,10 @@ async def test_managed_temp_inode_alias_cannot_bypass_generic_tool_guard(
     artifact_path = Path(cast("str", artifact["file_path"]))
     alias_path = tmp_path / "artifact-hard-link.md"
     await asyncio.to_thread(os.link, artifact_path, alias_path)
+    file_path = str(alias_path)
+    if relative_path:
+        file_path = alias_path.as_posix().lstrip("/")
+        (worktree / file_path).parent.mkdir(parents=True)
     event_loop_thread = threading.get_ident()
     lstat_threads: list[int] = []
     real_lstat = Path.lstat
@@ -3697,7 +3705,7 @@ async def test_managed_temp_inode_alias_cannot_bypass_generic_tool_guard(
     request = ToolCallRequest(
         tool_call={
             "name": "write_file",
-            "args": {"file_path": str(alias_path), "content": "overwrite"},
+            "args": {"file_path": file_path, "content": "overwrite"},
             "id": "generic-write",
             "type": "tool_call",
         },
@@ -4213,10 +4221,34 @@ async def test_sensitive_write_requires_classifier(
     assert len(model.calls) == 1
 
 
-async def test_inherited_anthropic_thinking_classifier_uses_json_schema(
+class _AnthropicModel(_StructuredModel):
+    _llm_type = "anthropic-chat"
+    profile: ClassVar[dict[str, object]] = {"structured_output": True}
+
+
+class _LegacyAnthropicModel(_StructuredModel):
+    """An Anthropic model whose profile does not advertise native support."""
+
+    _llm_type = "anthropic-chat"
+    profile: ClassVar[dict[str, object]] = {}
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "expected_kwargs"),
+    [
+        (_ThinkingAnthropicModel, {"method": "json_schema"}),
+        (_AnthropicModel, {"method": "json_schema"}),
+        (_LegacyAnthropicModel, {}),
+        (_StructuredModel, {}),
+    ],
+)
+async def test_anthropic_classifier_uses_native_structured_output(
     tmp_path: Path,
+    model_cls: type[_StructuredModel],
+    expected_kwargs: dict[str, object],
 ) -> None:
-    model = _ThinkingAnthropicModel(_allow_result())
+    """Anthropic models with native support get schema-constrained output."""
+    model = model_cls(_allow_result())
     middleware = _middleware(tmp_path)
     request, _store, _key = _request(
         tmp_path,
@@ -4232,7 +4264,7 @@ async def test_inherited_anthropic_thinking_classifier_uses_json_schema(
         args={"file_path": str(tmp_path / "old.py")},
     )
 
-    assert model.structured_output_kwargs == {"method": "json_schema"}
+    assert model.structured_output_kwargs == expected_kwargs
     assert plan["decisions"][0]["disposition"] == "classifier_allow"
 
 
@@ -6495,12 +6527,10 @@ def test_classifier_unavailable_reason_specializes_timeouts() -> None:
 async def test_classifier_opts_out_of_preserved_thinking_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The classifier must keep the forced tool call structured output needs.
+    """The classifier skips the Anthropic preserved-thinking binding.
 
-    An injected Anthropic `thinking` kwarg pushes `with_structured_output` onto
-    its unforced path, which drops `tool_choice` and raises when the model
-    answers in prose. One-shot classification replays no thinking blocks, so it
-    has nothing to gain from the binding in the first place.
+    One-shot classification replays no thinking blocks, so the binding would
+    only add latency and cost to every review.
     """
     factory = _RecordingModelFactory(_StructuredModel(_allow_result()))
     _install_model_factory(monkeypatch, factory)
@@ -8100,6 +8130,35 @@ async def test_oversized_unresolvable_write_path_keeps_the_plan_valid(
     assert len(decision["reason"]) <= _REASON_LIMIT
 
 
+@pytest.mark.parametrize(
+    ("file_path", "allowed"),
+    [
+        pytest.param("{root}/app.py", True, id="absolute-in-worktree"),
+        # Auto used to resolve this under the worktree; the tool writes it next to it.
+        pytest.param(
+            "{parent}/other-project/app.py", False, id="relative-names-a-sibling"
+        ),
+        pytest.param("app.py", False, id="relative-lands-at-root"),
+    ],
+)
+def test_routine_writes_judge_the_path_the_tool_writes(
+    tmp_path: Path, file_path: str, *, allowed: bool
+) -> None:
+    root = tmp_path.resolve()
+    call: ToolCall = {
+        "name": "write_file",
+        "args": {
+            "file_path": file_path.format(
+                root=root, parent=str(root.parent).lstrip("/")
+            )
+        },
+        "id": "call-1",
+        "type": "tool_call",
+    }
+
+    assert _routine_write_allowed(root, call) is allowed
+
+
 def test_unresolvable_home_path_is_reviewed_not_raised(tmp_path: Path) -> None:
     """An unknown `~name` denies the shortcut instead of failing the gate.
 
@@ -8118,6 +8177,80 @@ def test_unresolvable_home_path_is_reviewed_not_raised(tmp_path: Path) -> None:
             "id": "call-1",
             "type": "tool_call",
         },
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status",
+        "git status --porcelain=v2 -b",
+        "git diff --no-ext-diff --no-textconv",
+        "git diff --no-ext-diff --no-textconv --cached --stat HEAD~1",
+        "git diff --no-ext-diff --no-textconv refs/heads/main...HEAD -- src/app.py",
+        "git log --oneline -10",
+        "git log -n 5 --format=%H --author=alice",
+        "git log --no-ext-diff --no-textconv -p -- src/",
+        "git show --no-ext-diff --no-textconv HEAD",
+        "git show --no-ext-diff --no-textconv --stat --pretty=fuller HEAD",
+        "git ls-files --others --exclude-standard",
+        "git rev-parse --abbrev-ref HEAD",
+        "git rev-parse --short=8 HEAD",
+    ],
+)
+def test_fixed_repo_command_allows_read_only_git(tmp_path: Path, command: str) -> None:
+    """Read-only Git in a safe repo cannot invoke external renderers."""
+    _write_safe_git_config(tmp_path)
+    (tmp_path / "src").mkdir()
+    assert _fixed_repo_command_allowed(command, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Writes `.git/config`; a later `git status` then runs `core.fsmonitor`.
+        (
+            "git log -1 --pretty=format:'[core]%nfsmonitor = touch /tmp/x' "
+            "--output=.git/config"
+        ),
+        "git log --output .git/config",
+        "git diff --output=.git/hooks/pre-commit",
+        "git show HEAD --output=.git/config",
+        "git diff --ext-diff",
+        "git log -p --textconv",
+        "git show --show-signature",
+        "git diff --no-index a b",
+        # A value-taking option must not swallow a dangerous option as its value.
+        "git log -n --output=.git/config",
+        # Short tokens must match exactly, not as a prefix before `=`.
+        "git diff -p=--output",
+        # Options this list does not know go to the classifier.
+        "git log --end-of-options --output=.git/config",
+        "git status --unknown-future-flag",
+        "git diff",
+        "git log -S needle -p -- src/",
+        "git show HEAD:src/app.py",
+    ],
+)
+def test_fixed_repo_command_reviews_unlisted_git_options(
+    tmp_path: Path, command: str
+) -> None:
+    """Git options outside the allowlist go to the classifier.
+
+    The subcommand name alone does not make a Git command read-only: several
+    options write files or run programs.
+    """
+    _write_safe_git_config(tmp_path)
+    assert not _fixed_repo_command_allowed(command, tmp_path)
+
+
+def test_fixed_repo_command_treats_tokens_after_separator_as_paths(
+    tmp_path: Path,
+) -> None:
+    """After `--`, a token that looks like an option is a pathspec."""
+    _write_safe_git_config(tmp_path)
+    assert _fixed_repo_command_allowed(
+        "git diff --no-ext-diff --no-textconv -- --output=x", tmp_path
     )
 
 

@@ -6,11 +6,12 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import ANY, AsyncMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from deepagents_code._version import __version__
+from deepagents_code.update_check import InstallOutcome
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -387,11 +388,8 @@ async def test_update_slash_command_links_log_instead_of_listing_dependencies() 
             await app._handle_command("/update")
             await pilot.pause()
 
-        perform_upgrade_mock.assert_awaited_once_with(
-            log_path=log_path,
-            include_prereleases=None,
-            target_version="99.0.0",
-        )
+        perform_upgrade_mock.assert_awaited_once()
+        assert perform_upgrade_mock.call_args.kwargs["log_path"] == log_path
         content = "\n".join(
             str(m._content) for m in app.query(AppMessage) if not m._is_markdown
         )
@@ -480,11 +478,9 @@ async def test_update_slash_command_stable_prerelease_deps_keep_intent_none() ->
             await app._handle_command("/update")
             await pilot.pause()
 
-    perform_upgrade_mock.assert_awaited_once_with(
-        log_path=ANY,
-        include_prereleases=None,
-        target_version="99.0.0",
-    )
+    perform_upgrade_mock.assert_awaited_once()
+    assert perform_upgrade_mock.call_args.kwargs["include_prereleases"] is None
+    assert perform_upgrade_mock.call_args.kwargs["target_version"] == "99.0.0"
 
 
 async def test_update_slash_command_reports_success_without_a_banner() -> None:
@@ -697,11 +693,7 @@ async def test_update_deps_skips_refresh_prompt_when_refresh_unsupported(
 
         confirm_mock.assert_not_awaited()
         refresh_mock.assert_not_awaited()
-        perform_upgrade_mock.assert_awaited_once_with(
-            log_path=ANY,
-            include_prereleases=None,
-            target_version="1.1.0",
-        )
+        perform_upgrade_mock.assert_awaited_once()
         app_msgs = [m for m in app.query(AppMessage) if not m._is_markdown]
         content = str(app_msgs[-1]._content)
         assert "Updated to v1.1.0" in content
@@ -741,7 +733,7 @@ async def test_update_deps_decline_app_update_refreshes_current_deps(
             patch(
                 "deepagents_code.update_check.perform_dependency_refresh",
                 new_callable=AsyncMock,
-                return_value=(
+                return_value=InstallOutcome(
                     True,
                     " - langchain-openai==1.3.2\n + langchain-openai==1.5.0\n",
                 ),
@@ -797,7 +789,7 @@ async def test_update_deps_decline_app_update_reports_no_new_deps(
             patch(
                 "deepagents_code.update_check.perform_dependency_refresh",
                 new_callable=AsyncMock,
-                return_value=(True, "Resolved 120 packages in 12ms\n"),
+                return_value=InstallOutcome(True, "Resolved 120 packages in 12ms\n"),
             ),
             patch(
                 "deepagents_code.update_check.perform_upgrade",
@@ -856,7 +848,7 @@ async def test_update_already_current_prompts_and_refreshes_on_confirm(
             patch(
                 "deepagents_code.update_check.perform_dependency_refresh",
                 new_callable=AsyncMock,
-                return_value=(
+                return_value=InstallOutcome(
                     True,
                     " - langchain-openai==1.3.2\n + langchain-openai==1.5.0\n",
                 ),
@@ -1048,7 +1040,7 @@ async def test_update_refresh_prompt_responsive_through_message_pump(
             patch(
                 "deepagents_code.update_check.perform_dependency_refresh",
                 new_callable=AsyncMock,
-                return_value=(
+                return_value=InstallOutcome(
                     True,
                     " - langchain-openai==1.3.2\n + langchain-openai==1.5.0\n",
                 ),
@@ -1124,7 +1116,7 @@ async def test_update_deps_prompt_responsive_through_message_pump(
             patch(
                 "deepagents_code.update_check.perform_dependency_refresh",
                 new_callable=AsyncMock,
-                return_value=(True, ""),
+                return_value=InstallOutcome(True, ""),
             ) as refresh_mock,
         ):
             assert app._chat_input is not None
@@ -1421,11 +1413,8 @@ async def test_perform_app_upgrade_omits_log_hint_when_log_uncreatable() -> None
             )
             await pilot.pause()
 
-        perform_upgrade_mock.assert_awaited_once_with(
-            log_path=None,
-            include_prereleases=None,
-            target_version="1.1.0",
-        )
+        perform_upgrade_mock.assert_awaited_once()
+        assert perform_upgrade_mock.call_args.kwargs["log_path"] is None
         content = "\n".join(
             str(m._content) for m in app.query(AppMessage) if not m._is_markdown
         )

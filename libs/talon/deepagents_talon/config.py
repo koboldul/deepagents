@@ -1,6 +1,9 @@
 """Configuration loading for the Talon runtime host.
 
 Talon is an experimental runtime and is subject to change or removal at any time.
+Set `DEEPAGENTS_TALON_VERBOSITY` per assistant process: 1 (the default) disables
+interim chat updates, 2 permits at most two for long tasks, and 3 allows unrestricted
+updates. Final replies and host-visible tool activity are unaffected.
 """
 
 from __future__ import annotations
@@ -14,10 +17,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from deepagents_talon._errors import TalonConfigError
+from deepagents_talon._flags import parse_flag
+from deepagents_talon.history.profiles import EmbeddingProfile, parse_profile
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from deepagents_talon.history_profiles import EmbeddingProfile
     from deepagents_talon.sandbox import SandboxSettings
 
 _ASSISTANT_ID_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,128}")
@@ -25,17 +31,11 @@ _ENV_PREFIX = "DEEPAGENTS_TALON_"
 _RUNTIME_ENV_PREFIXES = (_ENV_PREFIX, "AGENT_", "LANGSMITH_", "OPENAI_", "SPEECH_", "TELEGRAM_")
 _RUNTIME_ENV_KEYS = frozenset(
     {
-        "BUILTIN_MCP_URL",
-        "HOST_LANGCHAIN_API_URL",
         "TELEGRAM_BOT_TOKEN",
         "VOYAGE_API_KEY",
         "OPENROUTER_API_KEY",
     }
 )
-
-
-class TalonConfigError(ValueError):
-    """Raised when Talon runtime configuration is invalid."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +72,7 @@ class TalonConfig:
             Runtime configuration with a validated assistant id and namespaced home.
 
         Raises:
-            TalonConfigError: If the assistant id or history connection URI is invalid.
+            TalonConfigError: If the assistant id, verbosity, or history connection URI is invalid.
         """
         values = os.environ if env is None else env
         assistant_id = _first_present(
@@ -101,6 +101,7 @@ class TalonConfig:
             env={key: value for key, value in values.items() if _is_runtime_env(key)},
         )
 
+        _ = config.verbosity
         _ = config.history_reindex
         _ = config.history_vector_search
         _ = config.history_embedding_profile
@@ -130,6 +131,15 @@ class TalonConfig:
             child.mkdir(mode=0o700, parents=True, exist_ok=True)
             child.chmod(0o700)
         return self.home
+
+    @property
+    def verbosity(self) -> int:
+        """Interim updates: 1 disables them, 2 allows at most two, 3 is unrestricted."""
+        value = self.env.get("DEEPAGENTS_TALON_VERBOSITY", "1")
+        if value not in {"1", "2", "3"}:
+            msg = "DEEPAGENTS_TALON_VERBOSITY must be 1, 2, or 3"
+            raise TalonConfigError(msg)
+        return int(value)
 
     @property
     def huggingface_cache_dir(self) -> Path:
@@ -200,11 +210,11 @@ class TalonConfig:
     @property
     def history_vector_search(self) -> bool:
         """Whether optional semantic history indexing is enabled."""
-        value = self.env.get("DEEPAGENTS_TALON_HISTORY_VECTOR_SEARCH", "false").strip().lower()
-        if value not in {"", "0", "false", "no", "off", "1", "true", "yes", "on"}:
+        parsed = parse_flag(self.env.get("DEEPAGENTS_TALON_HISTORY_VECTOR_SEARCH"), blank=False)
+        if parsed is None:
             msg = "DEEPAGENTS_TALON_HISTORY_VECTOR_SEARCH must be a boolean"
             raise TalonConfigError(msg)
-        return value in {"1", "true", "yes", "on"}
+        return parsed
 
     @property
     def history_reindex(self) -> bool:
@@ -218,8 +228,6 @@ class TalonConfig:
     @property
     def history_embedding_profile(self) -> EmbeddingProfile:
         """Validated embedding settings without importing optional provider packages."""
-        from deepagents_talon.history_profiles import parse_profile  # noqa: PLC0415
-
         return parse_profile(self.env)
 
     @property
@@ -250,9 +258,9 @@ class TalonConfig:
         return self._state_path("models.json", "model selection state")
 
     @property
-    def smart_model_state_path(self) -> Path:
-        """JSON file holding the assistant's `/smart-model` override."""
-        return self._state_path("smart-model.json", "smart model selection state")
+    def effort_state_path(self) -> Path:
+        """JSON file holding reasoning effort overrides by model."""
+        return self._state_path("effort.json", "reasoning effort state")
 
     def _state_path(self, name: str, description: str) -> Path:
         home = self.home.resolve()
@@ -267,6 +275,11 @@ class TalonConfig:
     def inbound_media_dir(self) -> Path:
         """Directory reserved for downloaded inbound channel media."""
         return self.home / "media" / "inbound"
+
+    @property
+    def outbound_media_dir(self) -> Path:
+        """Directory where files the agent sends are staged for channel upload."""
+        return self.home / "media" / "outbound"
 
 
 def _create_home(home: Path) -> None:

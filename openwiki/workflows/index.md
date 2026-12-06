@@ -1,5 +1,5 @@
 # Files
 
-- [Build and Modify a Deep Agent](build-a-deep-agent.md) - Build a Deep Agents graph with an explicit model, concrete filesystem backend, composed middleware, optional binary-content offload, and human approval policy. Validate assembly and the affected filesystem boundary with focused unit tests.
-- [Run and Resume a dcode Session](run-dcode-session.md) - Run dcode from model and configuration selection through server-backed execution, streaming, costs, recovery, and thread resume. Covers interactive, headless, and ACP process boundaries.
-- [Run and Interpret Evals](run-evals.md) - Operate the Deep Agents real-model eval suite and interpret its trial reports, exit codes, Harbor sandbox results, and unified cross-model comparisons.
+- [Build a Deep Agent](build-a-deep-agent.md) - Assemble a Deep Agents graph from SDK options through backend, profile, skills, middleware, permission, and subagent boundaries, then validate its observable behavior with focused tests.
+- [Run a dcode Session](run-dcode-session.md) - Run dcode through ACP, the interactive TUI, or a bounded headless session, including local-server readiness, durable workspace binding, remote transport invariants, interrupts, cancellation, and cleanup.
+- [Run Evals](run-evals.md) - Run deterministic Harbor tracing checks before credentialed Harbor evaluations, and understand matrix expansion, shard aggregation, and native-agent ATIF replay into LangSmith.

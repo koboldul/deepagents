@@ -90,6 +90,9 @@ _ALLOWLIST: dict[CallSite, str] = {
         "2956b508",
     ): "The client captures the directory used to launch or bind the server.",
     CallSite(
+        "client/non_interactive.py", "_select_thread", "Path.cwd", "3f41895f"
+    ): "Headless resume compares a thread's directory with the client's own.",
+    CallSite(
         "client/non_interactive.py", "_run_startup_command", "Path.cwd", "c745df8c"
     ): "The headless client runs startup commands in its active local workspace.",
     CallSite(
@@ -105,7 +108,7 @@ _ALLOWLIST: dict[CallSite, str] = {
         "client/non_interactive.py", "run_non_interactive", "Path.cwd", "164dbd9d", 2
     ): "The headless entrypoint evaluates client-side hook trust.",
     CallSite(
-        "client/non_interactive.py", "run_non_interactive", "Path.cwd", "0f2377b6"
+        "client/non_interactive.py", "run_non_interactive", "Path.cwd", "99c1d085"
     ): "The headless client sends its directory in run context.",
     CallSite(
         "config.py", "_dotenv_environment", "Path.cwd", "55cd4e5f"
@@ -153,10 +156,7 @@ _ALLOWLIST: dict[CallSite, str] = {
         "main.py", "_normalize_cwd_filter", "Path.cwd", "af8d4df1"
     ): "The CLI normalizes a client-side session filter.",
     CallSite(
-        "main.py", "_preload_session_mcp_server_info", "Path.cwd", "53b35c21"
-    ): "The CLI preloads MCP data before server requests.",
-    CallSite(
-        "main.py", "run_textual_cli_async", "Path.cwd", "47da3baa"
+        "main.py", "run_textual_cli_async", "Path.cwd", "fd9a100d"
     ): "The interactive CLI captures its launch directory.",
     CallSite(
         "main.py", "_run_acp_cli_async", "Path.cwd", "53b35c21"
@@ -183,7 +183,7 @@ _ALLOWLIST: dict[CallSite, str] = {
         "project_utils.py", "find_project_root", "Path.cwd", "60fa8f5e"
     ): "The helper default supports client callers; server callers pass a start path.",
     CallSite(
-        "skills/invocation.py", "discover_skills_and_roots", "Path.cwd", "7649626b"
+        "skills/invocation.py", "discover_skills_and_roots", "Path.cwd", "b527b014"
     ): "Skill invocation discovery runs in the TUI or headless client.",
     CallSite(
         "tool_catalog.py", "_load_mcp_server_info", "Path.cwd", "53b35c21"

@@ -1,163 +1,135 @@
 ---
-type: approval-and-intervention concept
-title: Permissions, Approval, and HITL
-description: Distinguishes filesystem enforcement and SDK interrupts from ACP session modes and Talon's persisted, channel-mediated approval routing. Covers Talon's experimental security limits, approval snapshots, and fail-closed unattended and delegated work.
-tags: [permissions, human-in-the-loop, talon, acp, security]
+type: access-control concept
+title: Permissions and Human-in-the-Loop Controls
+description: Distinguishes Deep Agents filesystem policy and HITL review from backend authority, Talon's exact-name approval snapshots and operator decisions, and remote async-subagent approval boundaries.
+tags: [permissions, human-in-the-loop, filesystem, backends, subagents, security]
 verified:
   - by: openwiki/0.4.2
-    at: 2026-10-01T08:06:30.386Z
+    at: 2026-12-03T08:05:09.116Z
 sources:
-  - id: openwiki-source-ad08e7a262f5792c6f16e1e5
-    resource: repo://libs/acp/examples/demo_agent.py
   - id: openwiki-source-05106e66a949150d557266a2
     resource: repo://libs/code/deepagents_code/agent.py
   - id: openwiki-source-a9143c1c174362216a1cfa2c
     resource: repo://libs/code/deepagents_code/approval_mode.py
-  - id: openwiki-source-64a0639fa3c785e1f9bedf80
-    resource: repo://libs/code/deepagents_code/ask_user.py
-  - id: openwiki-source-18abc7e59899514f067032b2
-    resource: repo://libs/code/deepagents_code/auto_mode.py
+  - id: openwiki-source-ecf20e7a2684ba0d2ae7d701
+    resource: repo://libs/code/deepagents_code/client/non_interactive.py
+  - id: openwiki-source-b93533cac55718d75277d1cf
+    resource: repo://libs/deepagents/deepagents/_excluded_middleware.py
+  - id: openwiki-source-e483ff4cfd25918c8107d575
+    resource: repo://libs/deepagents/deepagents/backends/filesystem.py
   - id: openwiki-source-0fc0e47059e4d07e23e50be2
     resource: repo://libs/deepagents/deepagents/graph.py
   - id: openwiki-source-0fb4155c19dd248acd3ffe4f
     resource: repo://libs/deepagents/deepagents/middleware/_fs_interrupt.py
+  - id: openwiki-source-e51c4102234507d1529a2440
+    resource: repo://libs/deepagents/deepagents/middleware/async_subagents.py
   - id: openwiki-source-fed4b84a38685f37e58018c5
     resource: repo://libs/deepagents/deepagents/middleware/filesystem.py
-  - id: openwiki-source-bf922bb2704cfd50154e92e5
-    resource: repo://libs/deepagents/README.md
-  - id: openwiki-source-f1280171b9d75cd28add0ec3
-    resource: repo://libs/deepagents/THREAT_MODEL.md
-  - id: openwiki-source-cd45145a8c3a51b52eab3c2b
-    resource: repo://libs/talon/deepagents_talon/background.py
+  - id: openwiki-source-114a1c7a58992fa867a94ef0
+    resource: repo://libs/deepagents/deepagents/middleware/subagents.py
+  - id: openwiki-source-851e3a9c96663d8db5ca3dec
+    resource: repo://libs/deepagents/tests/unit_tests/test_permissions.py
   - id: openwiki-source-6801a88de6305bc8cbdd259f
     resource: repo://libs/talon/deepagents_talon/host.py
-  - id: openwiki-source-cebe4ea270e21dce4de9b074
-    resource: repo://libs/talon/deepagents_talon/interfaces.py
-  - id: openwiki-source-82cac27adeecff8a900a40fa
-    resource: repo://libs/talon/deepagents_talon/mcp.py
   - id: openwiki-source-665a21e2fbd09a89d3f13ac0
     resource: repo://libs/talon/deepagents_talon/runtime.py
   - id: openwiki-source-267468fe937003d4716fe6c2
     resource: repo://libs/talon/deepagents_talon/tool_approvals.py
-  - id: openwiki-source-fdd0c2c3830b8e9a88502a57
-    resource: repo://libs/talon/README.md
-  - id: openwiki-source-a69daa62c9a3eb9a49f09bf9
-    resource: repo://libs/talon/tests/test_host.py
-  - id: openwiki-source-82dab853903c3a574614fd1e
-    resource: repo://libs/talon/tests/unit_tests/test_background.py
-  - id: openwiki-source-8de0ff38635f214c7268d8e7
-    resource: repo://libs/talon/tests/unit_tests/test_tool_approval_authorization.py
-  - id: openwiki-source-6cf260dd7a6018657221ec15
-    resource: repo://libs/talon/tests/unit_tests/test_tool_approval_batch.py
-  - id: openwiki-source-242a21b2da46507f58415265
-    resource: repo://libs/talon/tests/unit_tests/test_tool_approval_runtime.py
-  - id: openwiki-source-d4964daa078854bf4438d764
-    resource: repo://libs/talon/tests/unit_tests/test_tool_approvals.py
-generated: { by: "openwiki/0.4.2", at: "2026-10-01T08:06:30.386Z" }
+generated: { by: "openwiki/0.4.2", at: "2026-12-03T08:05:09.116Z" }
 ---
 
-# Permissions, Approval, and HITL
+# Permissions and Human-in-the-Loop Controls
 
-Tool exposure, a tool-level permission check, a graph interrupt, a human decision, and runtime containment answer different questions. A tool may be visible yet deny a particular call; a permitted call may pause; and approving a call is neither a sandbox nor a durable authorization grant. See [filesystem tools](/openwiki/concepts/tools-filesystem.md), [runtime behavior](/openwiki/architecture/runtime-behavior.md), [channel admission](/openwiki/concepts/talon-channel-admission.md), [ACP](/openwiki/integrations/acp.md), and [security](/openwiki/operations/security.md).
+Deep Agents deliberately separates **denial**, **review**, and **backend authority**. `FilesystemMiddleware` applies configured filesystem policy to its built-in tools. A `deny` stops that tool call before the backend operation; an `interrupt` is compiled into a `HumanInTheLoopMiddleware` predicate that pauses the graph for a human decision. The backend remains the component that actually reads, writes, searches, or executes. Consequently, filesystem permissions are not a universal ACL for direct backend callers or unrelated tools, and approving a call does not override a later deny check.
 
-> **Talon is experimental.** It is alpha-status, may change or be removed, and is not intended for production or enterprise use. Talon does **not** provide complete production-grade HITL policy, channel-administrator controls, or tenant isolation. Channel approval prompts are an experimental convenience, not a complete security boundary; channel access should be treated as direct access to the operator's agent, credentials, MCP tools, and local host resources. Its opt-in sandbox does not cover MCP tools.
+Talon adds two different controls above that SDK mechanism. Its persisted approval policy selects **exact tool names** that should cause an approve-or-reject interrupt; it is neither a path policy nor an authorization decision. When an enabled call interrupts, the runtime asks the originating channel's approval handler, and the host accepts a response only from the operator who initiated that run. The separate operator-context flag authorizes changes to the persisted policy; it does not automatically approve a tool call.
 
-## Choose the right control
+For filesystem-backed routes, both the requested virtual path and its symlink-resolved target matter. This prevents a configured rule from being bypassed via an alias, but it is not a replacement for backend containment, operating-system permissions, or deployment isolation. See [Backends](/openwiki/concepts/backends.md), [Tool Surface and Filesystem Policy](/openwiki/concepts/tools-filesystem.md), [Subagents and Skills](/openwiki/concepts/subagents-skills.md), [Talon Channel Admission](/openwiki/concepts/talon-channel-admission.md), [MCP](/openwiki/integrations/mcp.md), and [Security](/openwiki/operations/security.md).
 
-| Need | Mechanism | It does not provide |
-| --- | --- | --- |
-| Restrict a filesystem operation | `FilesystemPermission` | A human prompt or OS isolation |
-| Pause a selected SDK tool call | `HumanInTheLoopMiddleware` and `interrupt_on` | A deny rule or durable authorization |
-| Select interaction behavior for an ACP session | `SessionMode` interpreted by the agent | A standardized authorization or sandbox policy |
-| Require Talon review for a named tool | `tools.json` / `ToolApprovalStore` | A wildcard policy, availability grant, or sandbox |
-| Permit a Talon policy edit | `APPROVAL_OPERATOR` and `ACTIVE_APPROVALS` | Permission to execute arbitrary tools |
-| Obtain a Talon decision | `ToolApprovalHandler` through the origin channel | Execution by the channel or a general identity grant |
+## Four boundaries, not one permission system
 
-Deep Agents follows a **trust-the-LLM** model: containment belongs in installed tool implementations, backends, or a sandbox—not in prompts or a review dialog. HITL is opt-in and covers only selected calls. `StateBackend` does not execute shell commands; choosing `LocalShellBackend` is an explicit higher-power opt-in.
+| Control | Selects or enforces | Decision semantics | Important limit |
+| --- | --- | --- | --- |
+| `FilesystemPermission` | Built-in filesystem tool paths and `read`/`write` operations | Ordered `allow`, `deny`, or `interrupt` rule lookup | It is middleware enforcement, not a backend-wide ACL or execute policy. |
+| `HumanInTheLoopMiddleware` | A graph's configured or generated tool calls | Human may approve, edit, reject, or respond for generated filesystem entries | Removing the middleware removes review; it does not remove filesystem deny checks. |
+| Talon `ApprovalSnapshot` | Exact enabled tool names | Enabled names create approve-or-reject interrupts; absent and `false` names do not | A saved policy is a later-invocation graph configuration, not a grant for the current invocation. |
+| Talon channel operator | A pending Talon approval request | The originating operator can approve or reject the interrupted action batch | Cron, background delivery, and a missing approval handler fail closed to rejection. |
+| Remote `AsyncSubAgent` | Its own remote thread and graph | The child runtime owns its own interruption and response | The parent can observe waiting state but cannot answer or approve the child request. |
 
-## Three distinct ways to configure an interrupt
+## SDK filesystem rules and enforcement boundary
 
-### SDK policy: filesystem enforcement and graph routing
+A `FilesystemPermission` specifies `read` and/or `write`, absolute glob `paths`, and an `allow`, `deny`, or `interrupt` `mode`. Rules are evaluated in declaration order: the first matching rule wins, and an unmatched access is allowed. Patterns must start with `/`; `..` is invalid and `~` is unsupported.
 
-`FilesystemPermission` rules have read and/or write operations, absolute glob paths, and an `allow`, `deny`, or `interrupt` mode. Patterns must be absolute, cannot contain `..`, and do not support `~`. Rules are evaluated in declaration order: the first matching rule decides, and unmatched access is allowed. A deny is enforced before backend execution; bulk reads filter denied results. Potentially recursive deletes use conservative overlap checks so an earlier broad allow cannot expose a protected descendant.
-
-`interrupt` is separate from `deny`. Graph construction converts interrupt-mode filesystem rules into `HumanInTheLoopMiddleware` routing. Exact-path tools use ordinary first-match resolution. Bulk tools pause when their search scope may intersect an interrupt rule; routing deliberately treats omitted paths, current-directory aliases, absolute `glob` patterns, and relative patterns containing parent traversal conservatively. Filesystem-derived interrupts allow `approve`, `edit`, `reject`, and `respond`. An approved or edited call still enters the filesystem tool and its deny enforcement.
+The middleware applies the policy to its filesystem tools: `ls`, `read_file`, `write_file`, `edit_file`, `delete`, `glob`, and `grep`. It validates the tool path, performs the denial check, then calls the configured backend only if allowed. It also post-filters backend listings, glob matches, and grep matches so a denied result is not disclosed. `execute` is not an operation covered by this permission model. When an execution-capable backend is used, nonempty permissions are rejected unless every pattern is scoped to a `CompositeBackend` route; that route restriction does not add execute control.
 
 ```mermaid
 flowchart TD
-    Call["Filesystem tool call"] --> Gate{"Interrupt rule applies"}
-    Gate -->|Yes| Pause["LangGraph interrupt"]
-    Pause --> Decision{"Human decision"}
-    Decision -->|Reject or respond| Stop["Do not run operation"]
-    Decision -->|Approve or edit| Check
-    Gate -->|No| Check{"Tool denies path"}
-    Check -->|Yes| Denied["Return permission error"]
-    Check -->|No| Run["Run backend operation"]
+    Review["Generated HITL predicate"] --> Gate{"Interrupt rule matches"}
+    Gate -->|"No"| Call["Filesystem tool call"]
+    Gate -->|"Yes, approved or edited"| Call
+    Gate -->|"Rejected or response"| Halt["No tool execution"]
+    Call --> Validate["Validate requested path"]
+    Validate --> Check["Check requested and resolved target"]
+    Check --> Denied{"A candidate is denied"}
+    Denied -->|"Yes"| Error["Return permission error"]
+    Denied -->|"No"| Backend["Configured backend operation"]
+    Backend --> Filter["Filter returned denied or out-of-scope results"]
 ```
 
-Caption: Interrupt routing pauses before execution, while the filesystem tool remains the denial enforcement point.
+*Review happens before the tool. The tool's denial check runs again before the backend call; review never grants backend authority.*
 
-### ACP session mode: application-selected UX policy
+### Resolved targets and recursive deletion
 
-ACP's `SessionMode` is a session-facing choice, not a shared authorization model. In the demo agent, the `AgentSessionContext.mode` selects an `interrupt_on` map while building the graph: `ask_before_edits` gates edits, writes, plans, and `execute`; `accept_edits` gates only plans and `execute`; and `accept_everything` supplies no interrupts. The advertised mode names and descriptions communicate that behavior to the ACP client. An ACP integration can define different modes and mappings, so neither a mode ID nor a client selection itself proves authorization, containment, or identity.
+For a `FilesystemBackend`, including one selected through a `CompositeBackend` route, permission code resolves a requested path through symlinks and evaluates the resulting target as well. A deny on either candidate stops the call. A resolution failure is also an error rather than permission to proceed. Composite routing preserves the route prefix when reconstructing the resolved virtual path. `FilesystemBackend` itself enforces its virtual-root containment when `virtual_mode=True`; with `virtual_mode=False`, absolute paths and traversal can escape its configured root, so use it only for trusted local workflows.
 
-### dcode: live, thread-scoped approval behavior
+`delete` has an additional conservative guard. If a target may have descendants, it refuses deletion whenever a write-deny glob can overlap the target subtree, including a denied ancestor or descendant. This is intentionally stricter than an ordinary exact-path, first-match decision and avoids recursively removing protected children.
 
-dcode stores an `ApprovalMode` per LangGraph thread: `manual`, `auto`, or `yolo`. Missing, malformed, unavailable, or untrusted typed-mode context resolves to Manual. `AsyncApprovalHITLMiddleware` rereads the mode after model completion and uses a private in-process routing marker, so checkpointed graph state cannot forge an autonomous approval decision. `yolo` bypasses gated interruptions; `auto` does so only in eligible classifier-backed graphs. `AutoModeHITLMiddleware` combines the interrupt map with deterministic policy, classifier review, denial errors, and escalation to human review; its worktree boundary and optional narrow shell allowlist do not replace backend containment.
+## Interrupt rules and bulk operations
 
-`ask_user` is a different interrupt: it pauses from its own tool execution to obtain an answer, validates the resumed answer before attaching an authorization receipt, and depends on exception-catching middleware preserving `GraphBubbleUp`. Swallowing that exception also swallows the graph interrupt.
+At graph assembly, `create_deep_agent` turns interrupt-mode filesystem rules into per-tool `HumanInTheLoopMiddleware` entries. Read rules register `ls`, `read_file`, `glob`, and `grep`; write rules register `write_file`, `edit_file`, and `delete`. Generated entries allow `approve`, `edit`, `reject`, and `respond`. Caller-provided `interrupt_on` entries can replace a generated entry for the same tool, but cannot make a denied backend operation executable.
 
-## Talon: exact-name routing policy, not an ACL
+Exact-path predicates normalize the supplied path and, when a backend is available, also consider its resolved target. They request review only when an interrupt decision is present and no candidate is denied. Thus a deny wins over an interrupt even where the requested alias and target match different rules.
 
-Talon keeps an assistant-local `tools.json` mapping of **exact tool names** to booleans. An enabled entry produces approve/reject `interrupt_on` configuration; an absent or `false` entry produces no prompt. Names are not patterns. On first creation, defaults enable `update_tool_approvals`, `delete_conversations`, `update_mcp_server`, `start_async_task`, and `send_message`; a valid existing policy is retained unchanged.
+Bulk tools are necessarily conservative. `ls`, `glob`, `grep`, and `delete` pause if their reachable subtree could overlap an interrupt rule's literal glob anchor. A missing bulk path and current-directory aliases such as `.`, `./`, and `/.` are treated as the accessible root. `glob` also examines its pattern: an absolute pattern has its own search root, while a relative pattern containing `..` cannot be localized and is reviewed. An unanchored rule such as `/**/secrets` anchors at `/`, so it can review every relevant bulk call.
 
-This is graph routing, not an availability or authorization ACL. Disabling a prompt does not make a tool available, authorize its use, or provide OS/sandbox containment. In particular, `update_tool_approvals` checks operator authority and invocation context even if its own approval prompt is disabled.
+Bulk result filtering preserves the boundary established by that review. Denied results are always removed. Interrupt-mode results reached within the roots covered by the current bulk call remain available after the human approved the call. However, if a backend search returns a path or resolved target that needs interrupt approval **outside** those roots—such as an alias discovered below an otherwise unreviewed search root—the middleware drops it rather than leaking content that was not covered by the interrupt. This filtering is a result-disclosure safeguard; it does not retroactively approve or deny the backend's search operation.
 
-`ToolApprovalStore` accepts a bounded regular non-symlink JSON file, rejects malformed and duplicate entries, and freezes validated contents in an `ApprovalSnapshot`. Its revision is SHA-256 over persisted bytes. Updates validate the whole batch, lock the path, compare the expected revision, merge only on a match, and atomically replace the file. Conflicts and storage failures report errors rather than overwriting policy. The read tool distinguishes persisted from active revisions and reports inactive saved changes; a successful update reports `next_invocation` availability.
+## Graph composition and child boundaries
 
-At invocation start, `DeepAgentRuntime` reads the snapshot under its tools lock, rebuilds the graph if it differs from the active snapshot, and binds graph and snapshot in context variables. An in-flight graph and its policy-management closures therefore retain their starting snapshot. Saved changes apply on a subsequent invocation; an invalid saved policy prevents that next invocation rather than silently reusing an older policy.
+Declarative local `SubAgent` specifications inherit parent `permissions` and top-level `interrupt_on` only when those fields are omitted. An explicit value, including `[]` or an empty mapping, replaces the inherited value. The automatically added general-purpose subagent gets the parent-effective settings as well. Compiled subagents and remote `AsyncSubAgent` graphs are separately assembled policy boundaries and must be configured independently.
 
-### Policy self-edit has two gates
+Harness-profile exclusions run after stack assembly. `FilesystemMiddleware` and `SubAgentMiddleware` are protected scaffolding, whereas `HumanInTheLoopMiddleware` can be excluded. Removing HITL removes generated and caller-configured review in that graph, but does not remove filesystem deny checks inside the filesystem tools. Invalid, unmatched, ambiguous, or protected exclusions fail graph assembly.
 
-1. The **pre-edit** snapshot controls whether `update_tool_approvals` itself interrupts. Disabling that name cannot remove the interruption installed in the running graph.
-2. The update tool requires both `APPROVAL_OPERATOR` and `ACTIVE_APPROVALS`; it returns an authorization error without either.
+## CLI and headless approval handling
 
-The host derives `APPROVAL_OPERATOR` from trusted channel `ChannelExposure`, not inbound route or message metadata. A message needs an identified sender and either a configured operator ID or, for `self` exposure, a host-recognized `from_self` message. The runtime clears this authority for cron and background delivery. Prompt approval and operator authority are independent: the former resolves a routed action batch; the latter protects policy administration.
+Deep Agents Code has an additional product-level approval layer for its gated tools. Its interactive policy has `manual`, classifier-backed `auto`, and unrestricted `yolo` modes. Invalid values normalize to `manual`; the mode cycle can omit Auto when it is ineligible (for example, a remote sandbox) and omit YOLO when the organization or user disables its switcher. Entering YOLO still requires an explicit acknowledgement of the current warning policy, even if the recurring notification is suppressed.
 
-## From graph interrupt to channel decision
+At graph routing time, the approval mode is resolved from trusted run context and, for typed autonomous modes, a validated per-thread Store key (a SHA-256-derived key, not the raw thread ID). Missing, malformed, mismatched, or unreadable live-mode data fails closed to manual approval. `AsyncApprovalHITLMiddleware` rereads that mode after the model response and passes its decision through a transient, process-local marker rather than checkpointed graph state, so serialized state cannot forge autonomous routing. YOLO bypasses the gated-tool interrupt; Auto bypasses it only where that graph is eligible, while manual continues to interrupt.
 
-When the graph interrupts, Talon requires every item to have a unique nonempty resumable ID. It handles MCP elicitation separately by placing a cancellation response for every valid elicitation in the resume payload. Ordinary interrupts must have a nonempty sequence of action-request mappings. Talon flattens ordinary actions into one `ToolApprovalRequest`, identified by the first ordinary interrupt ID, asks its `ToolApprovalHandler` for one `approve` or `reject`, then fans that outcome out into explicit decisions and resumes the graph with one `Command(resume=...)`. Invalid IDs/actions fail before calling a handler, and the 50-round limit fails rather than implicitly resuming.
+In headless non-interactive execution, the client records validated HITL requests by interrupt ID, builds decisions, and resumes the graph with `Command(resume=...)`. Malformed approval payloads are rejected. The resume loop is bounded (50 turns by default, or `--max-turns`) to prevent repeated rejected calls from running indefinitely. By default, non-interactive operation auto-approves when shell use is disabled or unrestricted; with a restrictive shell allow-list it gates shell execution, and permission hooks can force calls through the client approval path.
 
-```mermaid
-sequenceDiagram
-    participant Graph as LangGraph
-    participant Runtime as DeepAgentRuntime
-    participant Host as TalonHost
-    participant Origin as Origin channel
-    Graph->>Runtime: Interrupt batch
-    Runtime->>Runtime: Validate and separate elicitation
-    Runtime->>Host: One ordinary action batch
-    Host->>Origin: Approval prompt
-    Origin->>Host: Accepted reply or reaction
-    Host->>Runtime: Approve or reject
-    Runtime->>Graph: Command resume payload
-```
+## Remote async children: visibility is not approval authority
 
-Caption: Talon aggregates ordinary actions into one channel decision while cancelling valid MCP elicitation separately.
+An `AsyncSubAgent` starts an independent remote Agent Protocol thread and run while recording task/thread/run information in the parent task registry. An interrupted child is surfaced as a waiting task, but the pending request belongs to the child thread: the user must answer it there and the parent cannot approve it. Updating creates a new child run under the configured interrupt or enqueue strategy; either can drop a pending child human request rather than answer it. Cancelling a waiting task marks the registry task cancelled without cancelling the paused child run.
 
-The host owns the pending decision, not the graph: it keeps one pending future per agent conversation, prompts through the originating channel, and removes the entry when the future resolves. When the originating sender is known, another sender's text reply cannot resolve it. A reaction also must match provider, conversation, prompt message, and sender. The channel conveys a decision; it neither runs the tool nor grants general authorization.
+Treat this as a deployment boundary as well as a UX boundary: the child may use its own system prompt and tools, and it must be configured with its own permissions and HITL behavior. Do not represent a parent-side task update or cancellation as a response to the child's human request.
 
-## Unattended and delegated work fails closed
+## Talon: persisted policy, invocation snapshot, and operator decision
 
-Protected ordinary actions are rejected for cron, background-result delivery, or a request without an approval handler. The runtime applies this even when a caller injects a handler. The host withholds both approval and OAuth authorization handlers for background-result delivery, and scheduled runs likewise have no interactive handlers. These paths do not wait for a person who is absent.
+Talon's tool approval policy is distinct from filesystem paths. It stores an exact-name boolean map in a bounded regular JSON file opened without following symlinks. Enabled names become approve-or-reject HITL entries; omitted or `false` names are not prompted. The defaults are materialized only when the file is missing. Updates use a locked byte-revision compare-and-swap, so a stale editor receives a conflict rather than silently overwriting a newer policy.
 
-Detached background subagents clear operator and authorization context. If one reaches a protected action, its result reports that the action did not run. Cron-only inline delegation runs within its already-unattended scheduled caller, disallows nested delegation, and cannot inherit interactive approval or authorization. This fail-closed behavior applies only to calls actually routed through the approval mechanism; it is not a claim that every possible tool or integration is protected.
+At startup Talon loads a snapshot to build its graph. Before an invocation, it reads the file again and rebuilds the graph if its immutable byte revision changed. The invocation binds that loaded snapshot in `ACTIVE_APPROVALS`; `get_tool_approvals` can therefore show a persisted revision that differs from the active revision, and a successful update reports availability on the next invocation. This prevents a tool from disabling its own review in the graph already executing.
 
-## Operating and testing safely
+The `update_tool_approvals` tool may persist changes only when both an active approval snapshot and an operator context are present. The runtime grants that context only when request metadata explicitly marks `tool_approval_operator` true and the turn is neither cron nor background delivery. A `false` policy value disables prompting; it does not confer that operator authorization.
 
-- Treat channel exposure, tool availability, filesystem denial, graph interruption, channel decision, operator authority, and backend/sandbox isolation as separate layers.
-- For ACP, document the concrete `SessionMode`-to-`interrupt_on` mapping supplied by that agent. Do not describe an ACP mode as a security grant.
-- Use exact names in Talon's `tools.json`. Persisted edits need a new invocation; use the revision from `get_tool_approvals` when updating.
-- Preserve the invocation snapshot and active-snapshot/operator checks when changing policy-management tools. Do not trust request metadata as proof of operator identity.
-- Build a Talon approval UI around one ordinary-action batch decision and validate interrupts before calling an external handler. Keep MCP elicitation out of that UI.
-- Test policy validation, defaults, CAS conflicts, and active-versus-saved snapshots in `test_tool_approvals.py`; test batch fan-out and unattended rejection in the tool-approval runtime and batch tests; test trusted sender/reaction matching and channel-derived authority in host authorization tests; and test unattended delivery wiring in `test_host.py`.
+When an enabled name interrupts, Talon validates resumable interrupt IDs and action-request payloads, batches the action requests into a `ToolApprovalRequest`, and calls the request's `approval_handler`. An approval produces an approve decision for every action in that batch; a rejection produces reject decisions. Cron, background-delivery, and missing-handler cases are auto-denied. The host records the pending request by agent conversation and sends the prompt to the original channel; it rejects replies from a different sender, so only the initiating operator can resolve it.
+
+## Operational guidance and focused tests
+
+- Use `deny` for actions that must not pass through the built-in filesystem tools. Use `interrupt` for per-call review, not as a durable access-control boundary.
+- Treat `FilesystemBackend` configuration as security-critical. Prefer a sandboxed or state/store backend in service deployments; `virtual_mode` is path containment, not process isolation.
+- Test aliases as well as their targets. For bulk tools, cover pathless calls, `.` aliases, absolute glob patterns, traversal-bearing relative patterns, and results which escape the initially reviewed search scope.
+- Configure each executable graph. Only declarative local subagents inherit omitted policy fields; remote and compiled children do not.
+- Do not try to resolve an async child's pending approval from its parent task tools; direct the user to the child thread.
+- For Talon, test the policy snapshot separately from the channel decision: policy changes should affect a new invocation, stale revisions should conflict, and scheduled/background turns should reject rather than wait for a person.
+- Focused permission tests cover ordered matching, resolved-target denies and interrupt routing, composite routes, recursive delete overlap, bulk predicate bypass cases, and removal of results that need review outside the covered bulk scope.

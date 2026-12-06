@@ -30,6 +30,11 @@ from deepagents_code.client.launch.server import (
     emit_preserved_log_notices,
     wait_for_server_healthy,
 )
+from deepagents_code.model_config import (
+    MissingCredentialsError,
+    MissingProviderPackageError,
+    ModelConfigError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -69,6 +74,7 @@ def _stub_posix_server_lifecycle(
         cwd: str,
         env: dict[str, str],
         stdout: int | IO[str] | None,
+        pass_fds: tuple[int, ...] = (),
     ) -> tuple[subprocess.Popen[Any], None]:
         process = subprocess.Popen(
             cmd,
@@ -78,6 +84,7 @@ def _stub_posix_server_lifecycle(
             stderr=subprocess.STDOUT,
             start_new_session=True,
             creationflags=0,
+            pass_fds=pass_fds,
         )
         return process, None
 
@@ -282,8 +289,124 @@ class TestServerPortSelection:
         assert server.port == 43210
 
 
+@pytest.mark.parametrize(
+    ("phase", "error"),
+    [
+        (
+            "health",
+            MissingCredentialsError(
+                'Missing credentials for "anthropic".\nUse /auth to recover.',
+                provider="anthropic",
+                env_var="ANTHROPIC_API_KEY",
+            ),
+        ),
+        ("exit", MissingCredentialsError("Credentials missing", provider="custom")),
+        (
+            "health_timeout",
+            MissingProviderPackageError(
+                "Provider package missing",
+                provider="fireworks",
+                package="langchain-fireworks",
+            ),
+        ),
+        (
+            "transport",
+            MissingProviderPackageError(
+                "Provider package missing",
+                provider="fireworks",
+                package="langchain-fireworks",
+            ),
+        ),
+        (
+            "status",
+            MissingCredentialsError(
+                "Credentials missing", provider="custom", env_var="CUSTOM_API_KEY"
+            ),
+        ),
+    ],
+)
+async def test_startup_preserves_recovery_errors(
+    phase: str,
+    error: ModelConfigError,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Errors emitted by the child retain recovery fields at every startup boundary."""
+    from deepagents_code._startup_error import emit_startup_failure
+
+    emit_startup_failure(error)
+    output = capsys.readouterr().err
+    process = MagicMock()
+    process.poll.return_value = 1 if phase in {"health", "exit"} else None
+    process.returncode = 1
+    server = ServerProcess()
+    server._process = process
+    monkeypatch.setattr(server, "_read_log_file", lambda: output)
+    client = _FakeAsyncClient(
+        OSError("connection closed")
+        if phase == "transport"
+        else SimpleNamespace(status_code=500)
+    )
+
+    ready = (
+        wait_for_server_healthy(
+            server.url,
+            process=process,
+            read_log=lambda: output,
+            timeout=0 if phase == "health_timeout" else 60,
+        )
+        if phase in {"health", "health_timeout"}
+        else server.wait_for_graph_ready()
+    )
+    with (
+        patch("httpx.AsyncClient", return_value=client),
+        pytest.raises(type(error)) as caught,
+    ):
+        await ready
+
+    assert str(caught.value) == str(error)
+    assert vars(caught.value) == vars(error)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not json",
+        "null",
+        "{}",
+        '{"type":"UnknownError","message":"failure","provider":"custom"}',
+        '{"type":"MissingCredentialsError","message":"failure","provider":1}',
+        '{"type":"MissingCredentialsError","message":"failure","provider":"custom","env_var":[]}',
+        '{"type":"MissingProviderPackageError","message":"failure","provider":"custom","package":false}',
+    ],
+)
+def test_invalid_recovery_details_preserve_fallback(payload: str) -> None:
+    from deepagents_code._startup_error import startup_error_from_output
+
+    error = startup_error_from_output(
+        f"DEEPAGENTS_STARTUP_ERROR_DETAILS:{payload}\n", "original startup failure"
+    )
+    assert isinstance(error, RuntimeError)
+    assert str(error) == "original startup failure"
+
+
 class TestWaitForServerHealthy:
     """Tests for the health-check polling loop."""
+
+    async def test_timeout_keeps_diagnostics(self) -> None:
+        from deepagents_code.client.launch.server import ServerStartupTimeoutError
+
+        output = "DEEPAGENTS_STARTUP_ERROR:Integration initialization failed\n"
+        with (
+            patch("httpx.AsyncClient", return_value=_FakeAsyncClient(OSError())),
+            pytest.raises(ServerStartupTimeoutError) as caught,
+        ):
+            await wait_for_server_healthy(
+                "http://localhost:2024", timeout=0, read_log=lambda: output
+            )
+
+        assert "Integration initialization failed" in str(caught.value).splitlines()[0]
+        assert output in str(caught.value)
 
     async def test_early_exit_promotes_marked_startup_error(self) -> None:
         """Marked server startup errors should survive app error trimming."""
@@ -370,6 +493,19 @@ class TestServerProcess:
             await server.wait_for_graph_ready("agent")
 
         assert client.urls == ["http://127.0.0.1:2024/assistants/agent/graph"]
+
+    async def test_wait_for_model_ready_resolves_model_endpoint(self) -> None:
+        """Model readiness asks only for the launch model, not the graph."""
+        client = _FakeAsyncClient(SimpleNamespace(status_code=200))
+        process = MagicMock()
+        process.poll.return_value = None
+        server = ServerProcess(host="127.0.0.1", port=2024)
+        server._process = process
+
+        with patch("httpx.AsyncClient", return_value=client):
+            await server.wait_for_model_ready()
+
+        assert client.urls == ["http://127.0.0.1:2024/dcode/model"]
 
     async def test_wait_for_graph_ready_surfaces_startup_marker(
         self, tmp_path: Path
@@ -491,6 +627,84 @@ class TestServerProcess:
         assert server._log_file is None
         assert not config_dir.exists()
         assert not log_path.exists()
+
+    async def test_after_spawn_runs_between_spawn_and_health_check(
+        self, tmp_path: Path
+    ) -> None:
+        """`after_spawn` overlaps server boot but finishes before health checks."""
+        config_dir = tmp_path / "runtime"
+        config_dir.mkdir()
+        (config_dir / "langgraph.json").write_text("{}")
+        events: list[str] = []
+
+        def spawn(*_args: object, **_kwargs: object) -> MagicMock:
+            events.append("spawn")
+            process = MagicMock()
+            process.poll.return_value = None
+            return process
+
+        async def after_spawn() -> None:  # noqa: RUF029  # matches the awaited hook
+            events.append("after_spawn")
+
+        async def healthy(*_args: object, **_kwargs: object) -> None:  # noqa: RUF029
+            events.append("health_check")
+
+        server = ServerProcess(config_dir=config_dir)
+        try:
+            with (
+                patch(
+                    "deepagents_code.client.launch.server._find_free_port",
+                    return_value=12345,
+                ),
+                patch(
+                    "deepagents_code.client.launch.server.subprocess.Popen",
+                    side_effect=spawn,
+                ),
+                patch(
+                    "deepagents_code.client.launch.server.wait_for_server_healthy",
+                    new=healthy,
+                ),
+            ):
+                await server.start(after_spawn=after_spawn)
+
+            assert events == ["spawn", "after_spawn", "health_check"]
+        finally:
+            server.stop()
+
+    async def test_after_spawn_cancellation_reaps_subprocess(
+        self, tmp_path: Path
+    ) -> None:
+        """Cancelling during `after_spawn` must not orphan the spawned server."""
+        config_dir = tmp_path / "runtime"
+        config_dir.mkdir()
+        (config_dir / "langgraph.json").write_text("{}")
+        process = MagicMock()
+        process.poll.return_value = None
+        health_check = AsyncMock()
+
+        server = ServerProcess(config_dir=config_dir)
+        with (
+            patch(
+                "deepagents_code.client.launch.server._find_free_port",
+                return_value=12345,
+            ),
+            patch(
+                "deepagents_code.client.launch.server.subprocess.Popen",
+                return_value=process,
+            ),
+            patch(
+                "deepagents_code.client.launch.server.wait_for_server_healthy",
+                new=health_check,
+            ),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await server.start(
+                after_spawn=AsyncMock(side_effect=asyncio.CancelledError)
+            )
+
+        health_check.assert_not_awaited()
+        process.send_signal.assert_called_once_with(signal.SIGTERM)
+        assert server._process is None
 
     async def test_start_cleanup_error_does_not_mask_startup_error(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1064,7 +1278,9 @@ class TestServerProcessStopIdempotency:
         """Repeated `stop()` calls tear the process down only once."""
         server = ServerProcess(host="127.0.0.1", port=2024)
         calls: list[int] = []
-        monkeypatch.setattr(server, "_stop_process_locked", lambda: calls.append(1))
+        monkeypatch.setattr(
+            server, "_stop_process_locked", lambda **_kwargs: calls.append(1)
+        )
 
         server.stop()
         server.stop()
@@ -1084,7 +1300,7 @@ class TestServerProcessStopIdempotency:
         release = threading.Event()
         calls: list[int] = []
 
-        def slow_stop_process() -> None:
+        def slow_stop_process(*, grace: float | None = None) -> None:  # noqa: ARG001
             calls.append(1)
             entered.set()
             release.wait(timeout=2.0)
@@ -1490,7 +1706,7 @@ class TestPosixServerOwnership:
 
         server._stop_process()
 
-        owner.terminate.assert_called_once_with(reap=process.poll)
+        owner.terminate.assert_called_once_with(reap=process.poll, grace=None)
         process.send_signal.assert_not_called()
         process.kill.assert_not_called()
         assert server._process is None
@@ -1516,7 +1732,7 @@ class TestPosixServerOwnership:
         server.stop()
         server.stop()
 
-        owner.terminate.assert_called_once_with(reap=process.poll)
+        owner.terminate.assert_called_once_with(reap=process.poll, grace=None)
 
     @pytest.mark.parametrize(
         ("failure", "error_type"),
@@ -1552,8 +1768,9 @@ class TestPosixServerOwnership:
         process.poll.return_value = None
         owner = MagicMock()
 
-        def terminate(*, reap: object) -> bool:
+        def terminate(*, reap: object, grace: float | None) -> bool:
             assert reap == process.poll
+            assert grace == server_module._ABANDONED_START_GRACE
             process.poll.return_value = 7
             return True
 
@@ -1583,7 +1800,9 @@ class TestPosixServerOwnership:
         ):
             await server.start()
 
-        owner.terminate.assert_called_once_with(reap=process.poll)
+        owner.terminate.assert_called_once_with(
+            reap=process.poll, grace=server_module._ABANDONED_START_GRACE
+        )
         assert server._process is None
         assert server._posix_owner is None
 
@@ -1745,6 +1964,42 @@ class TestTerminateServerProcess:
         ]
         process.wait.assert_called_once_with()
         process.kill.assert_not_called()
+
+    def test_grace_overrides_shutdown_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An explicit `grace` replaces the full graceful window.
+
+        Abandoned startups pass a short grace so a server stuck in its graph
+        build is killed without holding the full `_SHUTDOWN_TIMEOUT`.
+        """
+        self._patch_own_group(monkeypatch)
+        group_killed = False
+
+        def _killpg(_pgid: int, sig: int) -> None:
+            nonlocal group_killed
+            if sig == signal.SIGKILL:
+                group_killed = True
+            elif sig == 0 and group_killed:
+                raise ProcessLookupError
+
+        def _no_wait(_seconds: float) -> None:
+            msg = "a zero grace must escalate without waiting"
+            raise AssertionError(msg)
+
+        killpg = MagicMock(side_effect=_killpg)
+        monkeypatch.setattr("deepagents_code.client.launch.server.os.killpg", killpg)
+        monkeypatch.setattr("deepagents_code.client.launch.server.time.sleep", _no_wait)
+        process = self._own_group_process()
+
+        _terminate_server_process(process, grace=0)
+
+        assert killpg.call_args_list == [
+            ((4321, signal.SIGTERM),),
+            ((4321, 0),),
+            ((4321, signal.SIGKILL),),
+            ((4321, 0),),
+        ]
 
     def test_group_wait_ignores_exited_leader(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2237,6 +2492,74 @@ _WINDOWS_PROCESS_TEST_TIMEOUT = 10.0
 _POSIX_PROCESS_TEST_TIMEOUT = 10.0
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor inheritance")
+@pytest.mark.usefixtures("_real_posix_server_lifecycle")
+def test_gated_server_launch_preserves_bootstrap_descriptors(tmp_path: Path) -> None:
+    """The launch gate must retain the bootstrap's pipe and session-lock FDs."""
+    reader, writer = os.pipe()
+    process: subprocess.Popen[bytes] | None = None
+    owner: _SyncPosixOwnerGuard | None = None
+    try:
+        os.write(writer, b"ready")
+        process, owner = _spawn_posix_server_process(
+            [
+                sys.executable,
+                "-c",
+                f"import os; print(os.read({reader}, 5).decode('ascii'))",
+            ],
+            cwd=str(tmp_path),
+            env=dict(os.environ),
+            stdout=subprocess.PIPE,
+            pass_fds=(reader,),
+        )
+        output, _ = process.communicate(timeout=_POSIX_PROCESS_TEST_TIMEOUT)
+        assert process.returncode == 0
+        assert output == b"ready\n"
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=_POSIX_PROCESS_TEST_TIMEOUT)
+        if owner is not None:
+            owner.terminate(reap=process.poll if process is not None else None)
+        os.close(reader)
+        os.close(writer)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX watchdog grace budget")
+@pytest.mark.usefixtures("_real_posix_server_lifecycle")
+def test_owned_server_shutdown_honors_short_grace(tmp_path: Path) -> None:
+    """Abandoned startup must not wait the watchdog's full default grace."""
+    ready = tmp_path / "ready.pid"
+    process, owner = _spawn_posix_server_process(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, signal, time\n"
+                "from pathlib import Path\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"Path({str(ready)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "time.sleep(60)\n"
+            ),
+        ],
+        cwd=str(tmp_path),
+        env=dict(os.environ),
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        _wait_for_pid_file(ready)
+        started = time.monotonic()
+        _terminate_server_process(process, posix_owner=owner, grace=0.05)
+        maximum_stop_seconds = 2.0
+        assert time.monotonic() - started < maximum_stop_seconds
+        assert process.poll() is not None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=_POSIX_PROCESS_TEST_TIMEOUT)
+        owner.terminate(reap=process.poll, grace=0.0)
+
+
 def _wait_for_pid_file(path: Path) -> int:
     """Wait for a subprocess to publish a child pid."""
     deadline = time.monotonic() + _WINDOWS_PROCESS_TEST_TIMEOUT
@@ -2244,7 +2567,7 @@ def _wait_for_pid_file(path: Path) -> int:
         if path.exists():
             try:
                 return int(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 pass
         time.sleep(0.02)
     msg = f"Timed out waiting for pid file: {path}"
@@ -2302,7 +2625,7 @@ def _posix_process_is_running(pid: int) -> bool:
     stat_path = Path("/proc") / str(pid) / "stat"
     try:
         return stat_path.read_text(encoding="utf-8").split()[2] != "Z"
-    except (IndexError, OSError):
+    except IndexError, OSError:
         return True
 
 
@@ -2341,10 +2664,13 @@ class TestPosixServerProcessTree:
     def _patch_server_command(
         monkeypatch: pytest.MonkeyPatch,
         script: str,
+        module_dir: Path,
     ) -> None:
+        """Run the stand-in CLI through the actual parent-lifetime bootstrap."""
+        (module_dir / "langgraph_cli.py").write_text(script, encoding="utf-8")
         monkeypatch.setattr(
             "deepagents_code.client.launch.server._build_server_cmd",
-            lambda *_args, **_kwargs: [sys.executable, "-c", script],
+            lambda *_args, **_kwargs: [sys.executable, "-m", "langgraph_cli"],
         )
         monkeypatch.setattr(
             "deepagents_code.client.launch.server._port_in_use",
@@ -2363,6 +2689,7 @@ class TestPosixServerProcessTree:
         self._patch_server_command(
             monkeypatch,
             _posix_root_exits_with_child_script(pid_file, terminated_file),
+            tmp_path / "runtime",
         )
         child_pid: int | None = None
 
@@ -2413,6 +2740,7 @@ class TestPosixServerProcessTree:
         self._patch_server_command(
             monkeypatch,
             _posix_root_exits_with_child_script(pid_file, terminated_file),
+            tmp_path / "runtime",
         )
         child_pid: int | None = None
 
@@ -2467,6 +2795,7 @@ class TestPosixServerProcessTree:
         self._patch_server_command(
             monkeypatch,
             _posix_root_exits_with_child_script(pid_file, terminated_file),
+            tmp_path / "runtime",
         )
         child_pid: int | None = None
 
@@ -2895,3 +3224,99 @@ class TestWindowsServerProcessTree:
             self._assert_no_cleanup_warning(caplog)
         finally:
             server.stop()
+
+
+class TestLoopbackProxyBypass:
+    """Local probes stay direct without changing other clients' routing."""
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+    @pytest.mark.parametrize("proxy_source", ["environment", "system"])
+    async def test_start_preserves_proxy_policy(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        host: str,
+        proxy_source: str,
+    ) -> None:
+        """Startup preserves separate OS exceptions and the child's environment."""
+        import urllib.request
+
+        import httpx
+        import httpx._utils
+        import requests.utils
+
+        for name in tuple(os.environ):
+            if name.lower().endswith("_proxy"):
+                monkeypatch.delenv(name)
+        proxies = {
+            "http": "http://company-gateway:8080",
+            "https": "http://company-gateway:8443",
+        }
+        if proxy_source == "environment":
+            monkeypatch.setenv("HTTP_PROXY", proxies["http"])
+            monkeypatch.setenv("HTTPS_PROXY", proxies["https"])
+            monkeypatch.setenv("NO_PROXY", "corp.internal")
+
+        def get_proxies() -> dict[str, str]:
+            return urllib.request.getproxies_environment() or proxies
+
+        def bypass_proxy(hostname: str) -> bool:
+            env = urllib.request.getproxies_environment()
+            if env:
+                return any(
+                    hostname == host or hostname.endswith(f".{host}")
+                    for host in env.get("no", "").split(",")
+                    if host
+                )
+            return hostname.endswith(".corp.internal")
+
+        monkeypatch.setattr(httpx._utils, "getproxies", get_proxies)
+        monkeypatch.setattr(urllib.request, "getproxies", get_proxies)
+        monkeypatch.setattr(requests.utils, "getproxies", get_proxies)
+        monkeypatch.setattr(requests.utils, "proxy_bypass", bypass_proxy)
+        before = dict(os.environ)
+        direct = MagicMock(return_value=httpx.Response(200))
+        proxy = MagicMock(return_value=httpx.Response(200))
+        monkeypatch.setattr(
+            httpx.AsyncClient,
+            "_init_transport",
+            MagicMock(return_value=httpx.MockTransport(direct)),
+        )
+        monkeypatch.setattr(
+            httpx.AsyncClient,
+            "_init_proxy_transport",
+            MagicMock(return_value=httpx.MockTransport(proxy)),
+        )
+        (tmp_path / "langgraph.json").write_text("{}")
+        server = ServerProcess(config_dir=tmp_path, host=host, port=43210)
+        process = MagicMock(pid=1234)
+        process.poll.return_value = None
+        try:
+            with (
+                patch.object(server_module, "_port_in_use", return_value=False),
+                patch.object(server, "_launch_process", return_value=process) as launch,
+            ):
+                await server.start()
+                await server.wait_for_graph_ready()
+            assert [call.args[0].url.path for call in direct.call_args_list] == [
+                "/ok",
+                "/assistants/agent/graph",
+            ]
+            proxy.assert_not_called()
+            assert dict(os.environ) == before
+            child_env = launch.call_args.args[2]
+            assert {
+                k: v for k, v in child_env.items() if k.lower().endswith("_proxy")
+            } == {k: v for k, v in before.items() if k.lower().endswith("_proxy")}
+            assert (
+                requests.utils.get_environ_proxies("https://smith.corp.internal") == {}
+            )
+            assert (
+                requests.utils.get_environ_proxies("https://api.example.com")["https"]
+                == proxies["https"]
+            )
+            await wait_for_server_healthy("https://remote.example.com")
+            assert proxy.call_count == 1
+        finally:
+            server._process = None
+            server._stop_process()

@@ -33,6 +33,11 @@ on:
         type: string
         default: ""
         description: "Runner OS of the coverage leg; empty defaults to the primary 'os' input"
+      shards:
+        required: false
+        type: string
+        default: '["1/1"]'
+        description: "JSON array of \"INDEX/TOTAL\" strings splitting each primary-OS leg across runners (e.g. '[\"1/3\",\"2/3\",\"3/3\"]'). Exported as PYTEST_SHARD; only packages whose conftest reads it actually split"
 
 # `pull-requests: read` lets the reusable workflow read live PR labels for the
 # warnings bypass below; a called workflow can only narrow the caller's token,
@@ -48,15 +53,32 @@ env:
   UV_FROZEN: "true"
 
 jobs:
-  validate-inputs:
-    runs-on: ubuntu-latest
-    timeout-minutes: 1
+  build:
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        python-version: ${{ fromJSON(inputs.python-versions) }}
+        os:
+          - ${{ inputs.os }}
+        shard: ${{ fromJSON(inputs.shards) }}
+        include: ${{ fromJSON(inputs.extra-configurations) }}
+      fail-fast: false
+    name: "Python ${{ matrix.python-version }} (${{ matrix.os }})${{ matrix.shard && matrix.shard != '1/1' && format(' [{0}]', matrix.shard) || '' }}"
     steps:
-      - name: "🔍 Validate matrix inputs and coverage leg"
+      # Runs inside each leg rather than as a separate job so the matrix does
+      # not wait on an extra runner hop; unquoted versions (3.10 -> 3.1) still
+      # expand the matrix, so this step is what turns them into a clear error.
+      - name: "🔍 Validate matrix inputs"
         shell: bash
+        working-directory: .
         env:
           VERSIONS: ${{ inputs.python-versions }}
           EXTRAS: ${{ inputs.extra-configurations }}
+          SHARDS: ${{ inputs.shards }}
           PRIMARY_OS: ${{ inputs.os }}
           COV_PY: ${{ inputs.coverage-python-version }}
           COV_OS: ${{ inputs.coverage-os || inputs.os }}
@@ -67,6 +89,10 @@ jobs:
           fi
           if ! echo "$EXTRAS" | jq -e 'type == "array" and all(.[]; has("python-version") and has("os") and (.["python-version"] | type == "string") and (.os | type == "string"))' > /dev/null; then
             echo "::error::extra-configurations must be a JSON array of objects each with string 'python-version' and 'os' keys (got: $EXTRAS)"
+            exit 1
+          fi
+          if ! echo "$SHARDS" | jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and test("^[1-9][0-9]*/[1-9][0-9]*$"))' > /dev/null; then
+            echo "::error::shards must be a non-empty JSON array of \"INDEX/TOTAL\" strings (got: $SHARDS)"
             exit 1
           fi
           if [ -z "$COV_PY" ]; then
@@ -85,22 +111,6 @@ jobs:
           fi
           echo "Coverage will be collected on Python $COV_PY / $COV_OS"
 
-  build:
-    needs: validate-inputs
-    defaults:
-      run:
-        working-directory: ${{ inputs.working-directory }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      matrix:
-        python-version: ${{ fromJSON(inputs.python-versions) }}
-        os:
-          - ${{ inputs.os }}
-        include: ${{ fromJSON(inputs.extra-configurations) }}
-      fail-fast: false
-    name: "Python ${{ matrix.python-version }} (${{ matrix.os }})"
-    steps:
       - name: "📋 Checkout Code"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -114,7 +124,7 @@ jobs:
 
       - name: "🟩 Set up Node for Talon"
         if: inputs.working-directory == 'libs/talon'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
           node-version: "24"
 
@@ -174,10 +184,10 @@ jobs:
       # Release-sensitive runs must exercise the real ripgrep code path rather
       # than the Python fallback, so the install has no timeout here and a
       # failure reds the job — unless the PR carries `ci:skip-ripgrep`,
-      # which turns an apt failure into a tolerated continue (see
+      # which turns an install failure into a tolerated continue (see
       # RELEASING.md > "Release Failed: Ripgrep Install"). `merge_group` and
       # `push` stay strict even then: they have no PR label context to read,
-      # so an apt flake there still fails (for the merge queue, ejection is
+      # so a download flake there still fails (for the merge queue, ejection is
       # recoverable, whereas a silent skip at the last gate is not).
       #
       # `DEEPAGENTS_RIPGREP_EXPECTED=1` is consumed by `require_ripgrep` in
@@ -201,38 +211,35 @@ jobs:
           BYPASS: ${{ steps.ripgrep-bypass.outputs.bypass }}
         run: |
           set +e
-          sudo apt-get update && sudo apt-get install -y ripgrep
+          bash "$GITHUB_WORKSPACE/.github/scripts/release/install_ripgrep.sh"
           status=$?
           set -e
           if [ "$status" -eq 0 ]; then
             echo "DEEPAGENTS_RIPGREP_EXPECTED=1" >> "$GITHUB_ENV"
             exit 0
           fi
-          # apt failed. Tolerate it only when the PR is labeled; otherwise
+          # The install failed. Tolerate it only when the PR is labeled; otherwise
           # fail as before. The label only exists on a `pull_request`, so
           # `push`/`merge_group` always take the strict path.
           if [ "$BYPASS" != "true" ]; then
-            echo "::error::ripgrep install failed (apt exit $status) on a release-sensitive run and no 'ci:skip-ripgrep' label is present."
+            echo "::error::ripgrep install failed (exit $status) on a release-sensitive run and no 'ci:skip-ripgrep' label is present."
             exit "$status"
           fi
-          # Bypassed: run the same dpkg unwind and `rg` probe as the
-          # non-release path, then record the same artifact so the timeout
-          # comment workflow reports these legs too. `DEEPAGENTS_RIPGREP_EXPECTED`
-          # is only set when `rg` is actually usable, so a genuinely missing
-          # binary lets `require_ripgrep` skip the gated tests rather than
-          # fail them.
-          sudo timeout --signal=TERM --kill-after=10s 60s \
-            dpkg --configure -a || true
+          # Bypassed: run the same `rg` probe as the non-release path, then
+          # record the same artifact so the timeout comment workflow reports
+          # these legs too. `DEEPAGENTS_RIPGREP_EXPECTED` is only set when `rg`
+          # is actually usable, so a genuinely missing binary lets
+          # `require_ripgrep` skip the gated tests rather than fail them.
           if rg --version >/dev/null 2>&1; then
             echo "DEEPAGENTS_RIPGREP_EXPECTED=1" >> "$GITHUB_ENV"
             echo "::notice::ripgrep install reported failure but a usable rg is present; continuing with ripgrep"
             exit 0
           fi
           echo "timed-out=true" >> "$GITHUB_OUTPUT"
-          # Log the apt status: the bypass tolerates every non-zero status, so
-          # the status is the only thing that separates a mirror flake from a
+          # Log the exit status: the bypass tolerates every non-zero status, so
+          # the status is the only thing that separates a download flake from a
           # permanently broken install that will be bypassed on every re-run.
-          echo "::warning::ripgrep install failed (apt exit $status) on release PR; 'ci:skip-ripgrep' present — continuing without ripgrep (rg-gated tests will skip)"
+          echo "::warning::ripgrep install failed (exit $status) on release PR; 'ci:skip-ripgrep' present — continuing without ripgrep (rg-gated tests will skip)"
           package="${WORKING_DIRECTORY//\//-}"
           artifact="ripgrep-timeout-${package}-${MATRIX_OS}-${MATRIX_PYTHON}"
           marker="$RUNNER_TEMP/$artifact/warning.txt"
@@ -258,19 +265,18 @@ jobs:
         run: |
           set +e
           # `sudo timeout`, not `timeout sudo`: `timeout` must run as root to
-          # signal the root-owned `apt-get`. An unprivileged `timeout` gets
-          # EPERM, leaves the install orphaned holding the dpkg lock, and the
-          # bound silently does nothing.
+          # signal the root-owned installer. An unprivileged `timeout` gets
+          # EPERM, leaves the install orphaned, and the bound silently does
+          # nothing.
           sudo timeout --signal=TERM --kill-after=10s 120s \
-            bash -c 'apt-get update && apt-get install -y ripgrep'
+            bash "$GITHUB_WORKSPACE/.github/scripts/release/install_ripgrep.sh"
           status=$?
           set -e
 
           # coreutils `timeout` reports 124 when the command dies from the
           # initial TERM and 137 (128+9) when `--kill-after` escalates to
-          # KILL. apt defers TERM mid-transaction, so 137 is the likely status
-          # for a genuinely wedged install. Both mean "hit the bound"; every
-          # other non-zero status is a real apt failure that must fail the job.
+          # KILL. Both mean "hit the bound"; every other non-zero status is a
+          # real install failure that must fail the job.
           if [ "$status" -ne 124 ] && [ "$status" -ne 137 ]; then
             echo "timed-out=false" >> "$GITHUB_OUTPUT"
             if [ "$status" -eq 0 ]; then
@@ -279,17 +285,8 @@ jobs:
             exit "$status"
           fi
 
-          # A killed apt can leave dpkg mid-transaction. Unwind it so later
-          # steps don't trip over the lock, then check what actually landed:
-          # "the bound was hit" and "ripgrep is missing" are different facts,
-          # and only the second one should warn. The recovery itself is
-          # bounded: `dpkg --configure -a` can wait on the same lock or
-          # maintainer script that stalled the install, and without its own
-          # timeout the supposedly bounded step can burn the rest of the job's
-          # 20 minutes. A failed recovery is tolerated here — the
-          # `rg --version` probe below is what decides the warning.
-          sudo timeout --signal=TERM --kill-after=10s 60s \
-            dpkg --configure -a || true
+          # Check what actually landed: "the bound was hit" and "ripgrep is
+          # missing" are different facts, and only the second one should warn.
           if rg --version >/dev/null 2>&1; then
             echo "timed-out=false" >> "$GITHUB_OUTPUT"
             echo "DEEPAGENTS_RIPGREP_EXPECTED=1" >> "$GITHUB_ENV"
@@ -314,7 +311,7 @@ jobs:
         if: >-
           steps.ripgrep-install.outputs.timed-out == 'true' ||
           steps.ripgrep-strict.outputs.timed-out == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           # Whichever install step reported `timed-out` is the one that set
           # `artifact`/`marker`; the other's outputs are empty here, because the
@@ -375,6 +372,8 @@ jobs:
           PY_OS: ${{ matrix.os }}
           COV_PY: ${{ inputs.coverage-python-version }}
           COV_OS: ${{ inputs.coverage-os || inputs.os }}
+          # Empty on extra-configuration legs, which carry no shard axis.
+          PYTEST_SHARD: ${{ matrix.shard }}
           # A command-line `-W` filter outranks every ini `filterwarnings`
           # entry, so the bypass also demotes intentional `error:` filters.
           WARNINGS_FLAG: ${{ steps.warnings.outputs.flag }}

@@ -1,5 +1,5 @@
-from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +14,9 @@ from deepagents_talon.speech import (
     build_voice_transcriber,
     transcribe_voice_message,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _config(env: dict[str, str], tmp_path: Path) -> TalonConfig:
@@ -164,6 +167,7 @@ def test_local_pipeline_uses_talon_home_cache(tmp_path: Path, monkeypatch) -> No
         repo_id=DEFAULT_LOCAL_VOICE_TRANSCRIPTION_MODEL,
         cache_dir=str(tmp_path / "cache" / "models" / "huggingface"),
         token=False,
+        allow_patterns=["*.json", "*.safetensors"],
     )
     for loader in (modules["transformers"].AutoModel, modules["transformers"].AutoProcessor):
         loader.from_pretrained.assert_called_once_with(

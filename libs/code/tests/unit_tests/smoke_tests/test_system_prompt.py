@@ -100,7 +100,7 @@ def _assert_snapshot(
 
 
 @contextmanager
-def _mock_settings(tmp_path: Path) -> Generator[None, None, None]:
+def _mock_settings(tmp_path: Path) -> Generator[None]:
     """Patch filesystem settings and fixed runtime model identity.
 
     Mirrors the ``mock_settings`` pattern from ``test_end_to_end.py`` but
@@ -124,6 +124,7 @@ def _mock_settings(tmp_path: Path) -> Generator[None, None, None]:
 
     with (
         patch("deepagents_code.agent.credentials") as mock_s,
+        patch("deepagents_code.agent.invoked_name", return_value="dcode"),
         patch("deepagents_code.agent.runtime_state") as mock_runtime_state,
         patch("deepagents_code.agent.ensure_agent_dir", return_value=agent_dir),
         patch(

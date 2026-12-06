@@ -1,13 +1,13 @@
 """Unit tests for main entry point."""
 
 import asyncio
+import json
 import os
 import shutil
 import signal
 import sys
-from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -17,6 +17,8 @@ import pytest
 from rich.console import Console
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     from prompt_toolkit.layout import Layout
 
 from deepagents_code._env_vars import (
@@ -35,9 +37,12 @@ from deepagents_code.app import (
 )
 from deepagents_code.config import reset_langsmith_url_cache
 from deepagents_code.main import (
+    _UNPERSISTED_AUTO_UPDATE_FAILURE_NOTE,
     _auto_install_ripgrep_cli,
     _handle_termination_signal,
     _install_termination_signal_handlers,
+    _make_stdio_encoding_safe,
+    _prespawn_server,
     _print_session_stats,
     _render_teardown_thread_hints,
     _restart_current_process,
@@ -122,6 +127,77 @@ class TestTerminationSignalHandling:
         _install_termination_signal_handlers()
 
         install.assert_not_called()
+
+
+class TestMakeStdioEncodingSafe:
+    """Tests for `_make_stdio_encoding_safe`."""
+
+    def test_cp1252_stream_survives_unicode_glyphs(self):
+        """Unencodable glyphs degrade to "?" instead of raising."""
+        buffer = BytesIO()
+        stream = TextIOWrapper(buffer, encoding="cp1252")
+        with patch.object(sys, "stdout", stream), patch.object(sys, "stderr", stream):
+            _make_stdio_encoding_safe()
+            sys.stdout.write("✓ Server ready")
+            sys.stdout.flush()
+
+        assert buffer.getvalue() == b"? Server ready"
+
+    def test_stream_encoding_is_preserved(self):
+        """Only the error handler changes; the encoding stays untouched."""
+        buffer = BytesIO()
+        stream = TextIOWrapper(buffer, encoding="cp1252")
+        with patch.object(sys, "stdout", stream), patch.object(sys, "stderr", stream):
+            _make_stdio_encoding_safe()
+
+        assert stream.encoding == "cp1252"
+        assert stream.errors == "replace"
+
+    def test_non_reconfigurable_stream_is_left_alone(self):
+        """Streams without `reconfigure` (e.g. StringIO) do not raise."""
+        stream = StringIO()
+        with patch.object(sys, "stdout", stream), patch.object(sys, "stderr", stream):
+            _make_stdio_encoding_safe()
+
+        assert not stream.closed
+
+    def test_streams_handled_independently(self):
+        """A non-reconfigurable stdout must not stop stderr from being hardened.
+
+        In quiet mode `run_non_interactive` routes glyph-emitting output to
+        stderr, so a per-stream `continue` (not `break`/`return`) is
+        load-bearing: skipping stdout must still leave stderr reconfigured.
+        """
+        stdout = StringIO()  # no `reconfigure` -> skipped
+        stderr = TextIOWrapper(BytesIO(), encoding="cp1252")
+        with patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+            _make_stdio_encoding_safe()
+
+        assert stderr.errors == "replace"
+        assert not stdout.closed
+
+    def test_closed_stream_is_swallowed(self):
+        """A closed stream raises `ValueError` on reconfigure; swallowed, no crash."""
+        stream = TextIOWrapper(BytesIO(), encoding="cp1252")
+        stream.close()
+        with (
+            patch.object(sys, "stdout", stream),
+            patch.object(sys, "stderr", StringIO()),
+        ):
+            _make_stdio_encoding_safe()  # must not raise
+
+        assert stream.closed
+
+    def test_duck_typed_reconfigure_typeerror_is_swallowed(self):
+        """A `reconfigure` with an incompatible signature must not crash the run."""
+        # This `reconfigure` takes no args, so calling it with `errors=` raises
+        # `TypeError` — the failure mode a non-stdlib stream wrapper (e.g. a
+        # capture/tee library) could exhibit. The guard must not propagate it.
+        stream = SimpleNamespace(reconfigure=lambda: None)
+        with patch.object(sys, "stdout", stream), patch.object(sys, "stderr", stream):
+            _make_stdio_encoding_safe()  # must not raise
+
+        assert hasattr(stream, "reconfigure")
 
 
 class TestStartupAutoUpdate:
@@ -308,13 +384,13 @@ class TestStartupAutoUpdate:
         lines = [str(c.args[0]) for c in console.print.call_args_list]
         printed = " ".join(lines)
         assert "Warning:" in printed
-        # The source places the warning *before* the `Launching...` status
+        # The source places the warning *before* the restart status
         # deliberately, so `_confirm_update_after_restart`'s row-erase in the
         # next generation cannot wipe it. Substring checks over the joined
         # output would pass with the two prints swapped, so pin the order.
         warning_index = next(i for i, line in enumerate(lines) if "Warning:" in line)
         launching_index = next(
-            i for i, line in enumerate(lines) if "Launching..." in line
+            i for i, line in enumerate(lines) if "Restarting to load v9.9.9..." in line
         )
         assert warning_index < launching_index
         # The path's `[legacy]` segment must be Rich-escaped (`\[legacy]`)
@@ -327,7 +403,7 @@ class TestStartupAutoUpdate:
         # The warning is about the *next* manual launch, so it must not claim
         # this session stays on the old version.
         assert "Continuing with v" not in printed
-        assert "Launching..." in printed
+        assert "Restarting to load v9.9.9..." in printed
 
     def test_update_held_by_another_session_is_skipped(self) -> None:
         """A terminal that loses the update race launches on the old version.
@@ -566,10 +642,18 @@ class TestStartupAutoUpdate:
 
         assert os.environ[INVOKED_AS] == "abc"
 
-    def test_failed_update_does_not_restart_and_continues(self) -> None:
-        """A failed upgrade must not restart; it surfaces the error and returns."""
+    def test_failure_with_notice_suppresses_generic_command(self) -> None:
+        """A failure notice is printed and no conflicting command follows."""
         console = MagicMock()
-        upgrade = AsyncMock(return_value=(False, "pip exploded", None))
+        notice = "Python 3.14 is required; migrating [tool] environment."
+
+        def install(
+            *, on_notice: Callable[[str], None], **_kwargs: object
+        ) -> tuple[bool, str, None]:
+            on_notice(notice)
+            return False, "pip exploded", None
+
+        upgrade = AsyncMock(side_effect=install)
 
         with (
             patch("deepagents_code.config._is_editable_install", return_value=False),
@@ -602,10 +686,229 @@ class TestStartupAutoUpdate:
             _run_startup_auto_update(console)
 
         upgrade.assert_awaited_once()
-        mark_failed.assert_called_once_with("9.9.9")
+        # Unregistered, so presence is unknown: migrating could break
+        # sessions running in other terminals.
+        assert upgrade.call_args.kwargs["allow_python_migration"] is False
+        mark_failed.assert_called_once_with("9.9.9", deferred=False)
+        restart.assert_not_called()
+        console.print.assert_any_call(
+            notice, markup=False, highlight=False, soft_wrap=True
+        )
+        printed = " ".join(str(c.args[0]) for c in console.print.call_args_list)
+        # The returned-failure branch ran, not the exception fallback.
+        assert "see the message above" in printed
+        assert "before startup" not in printed
+        assert "Run manually" not in printed
+        assert "pip exploded" not in printed
+
+    def test_deferred_migration_continues_without_failure(self) -> None:
+        """A deferral launches the current version and is not a failure."""
+        console = MagicMock()
+
+        def install(
+            *,
+            on_notice: Callable[[str], None],
+            on_migration_deferred: Callable[[], None],
+            **_kwargs: object,
+        ) -> tuple[bool, str, None]:
+            on_migration_deferred()
+            on_notice("v9.9.9 requires migrating dcode to Python 3.14.")
+            return False, "v9.9.9 requires migrating dcode to Python 3.14.", None
+
+        with (
+            patch("deepagents_code.config._is_editable_install", return_value=False),
+            patch(
+                "deepagents_code.update_check.is_auto_update_enabled",
+                return_value=True,
+            ),
+            patch(
+                "deepagents_code.update_check.get_cached_update_available",
+                return_value=(True, "9.9.9"),
+            ),
+            patch(
+                "deepagents_code.update_check.format_release_age_parenthetical",
+                return_value="",
+            ),
+            patch(
+                "deepagents_code.update_check.create_update_log_file",
+                return_value=None,
+            ),
+            patch(
+                "deepagents_code.update_check.perform_upgrade",
+                AsyncMock(side_effect=install),
+            ),
+            patch(
+                "deepagents_code.update_check.mark_startup_auto_update_failed",
+                return_value=False,
+            ) as mark_failed,
+            patch("deepagents_code.main._restart_current_process") as restart,
+        ):
+            _run_startup_auto_update(console)
+
+        # Recorded as a deferral, so the next launch retries the migration
+        # once it is the only session instead of reporting a failure.
+        mark_failed.assert_called_once_with("9.9.9", deferred=True)
         restart.assert_not_called()
         printed = " ".join(str(c.args[0]) for c in console.print.call_args_list)
-        assert "Auto-update failed" in printed
+        assert "Continuing with v" in printed
+        assert "failed" not in printed
+        assert "Run manually" not in printed
+        # A lost marker only repeats the deferral, which installs nothing.
+        assert _UNPERSISTED_AUTO_UPDATE_FAILURE_NOTE not in printed
+
+    @staticmethod
+    @contextmanager
+    def _pending_migration(
+        *, deferred_before: bool, sole: bool, upgrade: AsyncMock, windows: bool = False
+    ) -> Iterator[MagicMock]:
+        """Patch a launch with v9.9.9 available, optionally after a deferral.
+
+        Yields:
+            The `mark_startup_auto_update_failed` mock.
+        """
+        with (
+            patch("deepagents_code.update_check._is_windows", return_value=windows),
+            patch("deepagents_code.config._is_editable_install", return_value=False),
+            patch(
+                "deepagents_code.update_check.is_auto_update_enabled",
+                return_value=True,
+            ),
+            patch(
+                "deepagents_code.update_check.get_cached_update_available",
+                return_value=(True, "9.9.9"),
+            ),
+            patch(
+                "deepagents_code.update_check.startup_auto_update_was_deferred",
+                return_value=deferred_before,
+            ),
+            patch("deepagents_code._session_lock.is_sole_session", return_value=sole),
+            patch(
+                "deepagents_code.update_check.format_release_age_parenthetical",
+                return_value="",
+            ),
+            patch(
+                "deepagents_code.update_check.create_update_log_file",
+                return_value=None,
+            ),
+            patch("deepagents_code.update_check.perform_upgrade", upgrade),
+            patch(
+                "deepagents_code.update_check.mark_startup_auto_update_failed"
+            ) as mark_failed,
+            patch("deepagents_code.main._restart_current_process"),
+        ):
+            yield mark_failed
+
+    @pytest.mark.parametrize("deferred_before", [False, True])
+    def test_sole_session_allows_migration(self, *, deferred_before: bool) -> None:
+        """With no other session running, startup may migrate Python."""
+        upgrade = AsyncMock(return_value=(False, "", None))
+
+        with self._pending_migration(
+            deferred_before=deferred_before, sole=True, upgrade=upgrade
+        ):
+            _run_startup_auto_update(MagicMock())
+
+        upgrade.assert_awaited_once()
+        assert upgrade.call_args.kwargs["allow_python_migration"] is True
+
+    def test_deferred_migration_waits_while_other_sessions_run(self) -> None:
+        """A deferred migration repeats its guidance without re-attempting."""
+        console = MagicMock()
+        upgrade = AsyncMock()
+
+        with self._pending_migration(
+            deferred_before=True, sole=False, upgrade=upgrade
+        ) as mark_failed:
+            _run_startup_auto_update(console)
+
+        upgrade.assert_not_called()
+        mark_failed.assert_not_called()
+        printed = " ".join(str(c.args[0]) for c in console.print.call_args_list)
+        assert "v9.9.9 needs a Python update. Nothing was installed." in printed
+        assert "Quit every dcode session" in printed
+        assert "Continuing with v" in printed
+        assert "Updating dcode" not in printed
+        assert "did not complete" not in printed
+
+    def test_windows_deferral_is_repeated_by_perform_upgrade(self) -> None:
+        """Windows defers updates without a migration too, so none is assumed."""
+        console = MagicMock()
+        guidance = "On Windows, dcode cannot rebuild the environment it runs from."
+
+        def defer(
+            *,
+            on_notice: Callable[[str], None],
+            on_migration_deferred: Callable[[], None],
+            **_kwargs: object,
+        ) -> tuple[bool, str, None]:
+            on_migration_deferred()
+            on_notice(guidance)
+            return False, guidance, None
+
+        upgrade = AsyncMock(side_effect=defer)
+        with self._pending_migration(
+            deferred_before=True, sole=False, upgrade=upgrade, windows=True
+        ) as mark_failed:
+            _run_startup_auto_update(console)
+
+        upgrade.assert_awaited_once()
+        mark_failed.assert_called_once_with("9.9.9", deferred=True)
+        printed = " ".join(str(c.args[0]) for c in console.print.call_args_list)
+        assert guidance in printed
+        assert "needs a Python update" not in printed
+        assert "Continuing with v" in printed
+
+    def test_unverified_install_exits_instead_of_launching(self) -> None:
+        """A changed but unverified environment stops startup instead of launching."""
+        console = MagicMock()
+
+        def install(
+            *,
+            on_notice: Callable[[str], None],
+            on_unverified_install: Callable[[], None],
+            **_kwargs: object,
+        ) -> tuple[bool, str, None]:
+            on_notice("Could not verify installation of v9.9.9.")
+            on_unverified_install()
+            return False, "Could not verify installation of v9.9.9.", None
+
+        with (
+            patch("deepagents_code.config._is_editable_install", return_value=False),
+            patch(
+                "deepagents_code.update_check.is_auto_update_enabled",
+                return_value=True,
+            ),
+            patch(
+                "deepagents_code.update_check.get_cached_update_available",
+                return_value=(True, "9.9.9"),
+            ),
+            patch(
+                "deepagents_code.update_check.format_release_age_parenthetical",
+                return_value="",
+            ),
+            patch(
+                "deepagents_code.update_check.create_update_log_file",
+                return_value=None,
+            ),
+            patch(
+                "deepagents_code.update_check.perform_upgrade",
+                AsyncMock(side_effect=install),
+            ),
+            patch(
+                "deepagents_code.update_check.mark_startup_auto_update_failed",
+                return_value=True,
+            ) as mark_failed,
+            patch("deepagents_code.main._restart_current_process") as restart,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            _run_startup_auto_update(console)
+
+        assert exc_info.value.code == 1
+        # The cooldown stops the next launch from repeating the install.
+        mark_failed.assert_called_once_with("9.9.9", deferred=False)
+        restart.assert_not_called()
+        printed = " ".join(str(c.args[0]) for c in console.print.call_args_list)
+        assert "Continuing with" not in printed
 
     def test_unpersisted_failure_marker_warns_user(self) -> None:
         """An unwritable cooldown marker must be surfaced, not silently dropped."""
@@ -724,7 +1027,8 @@ class TestStartupAutoUpdate:
         upgrade.assert_not_called()
         restart.assert_not_called()
         printed = " ".join(str(c.args[0]) for c in console.print.call_args_list)
-        assert "recent failed attempt" in printed
+        assert "last attempt did not complete" in printed
+        assert " update" in printed
 
     def test_editable_install_skips_update(self) -> None:
         """Editable installs must short-circuit before any PyPI/install work."""
@@ -1172,7 +1476,7 @@ class TestStartupAutoUpdate:
         printed = " ".join(str(c.args[0]) for c in console.print.call_args_list)
         assert "again to start on v9.9.9" in printed
 
-    def test_restart_after_update_skips_rewrite_when_not_terminal(
+    def test_restart_after_update_confirms_without_escapes_when_not_terminal(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Redirected (non-terminal) output is not polluted with escape codes."""
@@ -1185,6 +1489,7 @@ class TestStartupAutoUpdate:
 
         with (
             patch("deepagents_code.config._is_editable_install", return_value=False),
+            patch("deepagents_code._version.__version__", "9.9.9"),
             patch(
                 "deepagents_code.update_check.is_update_check_enabled",
                 return_value=True,
@@ -1207,12 +1512,14 @@ class TestStartupAutoUpdate:
 
         output = stream.getvalue()
         assert "\x1b" not in output
-        assert "Updated to v9.9.9." not in output
+        assert "Updated to v9.9.9." in output
 
+    @pytest.mark.parametrize("metadata_updated", [False, True])
     def test_failed_restart_does_not_confirm_update(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, *, metadata_updated: bool
     ) -> None:
         """A re-exec that did not change the version must not confirm the update."""
+        monkeypatch.setattr("deepagents_code._version.__version__", "0.1.88")
         console = MagicMock()
         console.is_terminal = True
         console.width = 80
@@ -1231,7 +1538,7 @@ class TestStartupAutoUpdate:
             # The install did not change the running version.
             patch(
                 "deepagents_code.update_check.is_installed_version_at_least",
-                return_value=False,
+                return_value=metadata_updated,
             ),
             patch(
                 "deepagents_code.update_check.get_cached_update_available",
@@ -1249,18 +1556,13 @@ class TestStartupAutoUpdate:
         console.control.assert_not_called()
         printed = " ".join(str(c.args[0]) for c in console.print.call_args_list)
         assert "Updated to v9.9.9." not in printed
+        assert "restart loop" in printed
+        assert "Continuing with v0.1.88." in printed
 
     def test_version_check_failure_skips_confirm_in_isolation(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The confirm must be gated solely by `is_installed_version_at_least`.
-
-        With nothing available (`(False, None)`) the function returns before the
-        restart-loop guard, so the only path that could print the stable update
-        status is the confirm block. This pins the
-        `is_installed_version_at_least(restarted_for)`
-        condition: dropping it would let the confirm fire here and fail the test.
-        """
+        """An unchanged running version must not confirm even with no cached update."""
         stream = StringIO()
         console = Console(file=stream, force_terminal=True, no_color=True, width=80)
         monkeypatch.setenv("DEEPAGENTS_CODE_RESTARTED_AFTER_UPDATE", "9.9.9")
@@ -1309,6 +1611,7 @@ class TestStartupAutoUpdate:
 
         with (
             patch("deepagents_code.config._is_editable_install", return_value=False),
+            patch("deepagents_code._version.__version__", "9.9.8"),
             patch(
                 "deepagents_code.update_check.is_update_check_enabled",
                 return_value=True,
@@ -1351,7 +1654,8 @@ class TestStartupAutoUpdate:
         assert "Updated to v9.9.8." in output
         assert "v9.9.8. Launched." not in output
         # ...and the newer version still goes through the upgrade path.
-        assert "v9.9.9. Launching..." in output
+        assert "Restarting to load v9.9.9..." in output
+        assert "Updated to v9.9.9" not in output
 
     def test_project_mcp_prompt_interrupt_aborts_before_tui(self) -> None:
         """Ctrl+C at the project MCP prompt exits before launching Textual."""
@@ -2188,6 +2492,74 @@ class TestAppResult:
     """Tests for the AppResult dataclass."""
 
 
+class TestRunTextualCliAsyncPrespawn:
+    """The server spawns before the app loads only when the app can adopt it."""
+
+    async def test_prespawned_server_reaches_app_and_is_closed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The app gets the early server, which is closed even if the app fails."""
+        prespawned = MagicMock(aclose=AsyncMock())
+        monkeypatch.setattr(
+            "deepagents_code.main._prespawn_server", AsyncMock(return_value=prespawned)
+        )
+        captured: dict[str, Any] = {}
+
+        async def _crash(**kwargs: Any) -> AppResult:
+            captured.update(kwargs)
+            await asyncio.sleep(0)
+            msg = "boom"
+            raise RuntimeError(msg)
+
+        with patch("deepagents_code.app.run_textual_app", new=_crash):
+            result = await run_textual_cli_async(
+                "agent", thread_id="t-1", model_name="openai:gpt-5.5", no_mcp=True
+            )
+
+        assert result.return_code == 1
+        assert captured["prespawned_server"] is prespawned
+        prespawned.aclose.assert_awaited_once()
+
+    async def test_resume_keeps_late_spawn(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`-r` can change the agent, so the server must wait for resolution."""
+        prespawn = AsyncMock()
+        monkeypatch.setattr("deepagents_code.main._prespawn_server", prespawn)
+        captured: dict[str, Any] = {}
+
+        async def _stub(**kwargs: Any) -> AppResult:
+            captured.update(kwargs)
+            await asyncio.sleep(0)
+            return AppResult(return_code=0, thread_id="t-1")
+
+        with patch("deepagents_code.app.run_textual_app", new=_stub):
+            await run_textual_cli_async(
+                "agent",
+                resume_thread="__MOST_RECENT__",
+                model_name="openai:gpt-5.5",
+                no_mcp=True,
+            )
+
+        prespawn.assert_not_awaited()
+        assert captured["prespawned_server"] is None
+
+    async def test_ripgrep_install_keeps_late_spawn(self) -> None:
+        """The server must inherit a managed `rg` that is not installed yet."""
+        with (
+            patch(
+                "deepagents_code.main._should_ensure_managed_ripgrep",
+                return_value=True,
+            ),
+            patch(
+                "deepagents_code.client.launch.server_manager.PrespawnedServer"
+            ) as server_cls,
+        ):
+            assert await _prespawn_server({}, cwd=Path(), thread_id=None) is None
+
+        server_cls.assert_not_called()
+
+
 class TestRunTextualCliAsyncMcp:
     """Tests for MCP/server kwargs forwarding in interactive server mode.
 
@@ -2335,11 +2707,11 @@ class TestRunTextualCliAsyncMcp:
     @pytest.mark.parametrize(
         ("main_model", "classifier"),
         [
-            ("anthropic:claude-opus-5", "anthropic:claude-sonnet-5"),
+            ("anthropic:claude-opus-5", "anthropic:claude-sonnet-5-5"),
             ("google_genai:gemini-3.1-pro", "google_genai:gemini-3.8-flash"),
             ("google_vertexai:gemini-3.1-pro", "google_vertexai:gemini-3.8-flash"),
             ("openai:gpt-5.6-sol", "openai:gpt-5.6-luna"),
-            ("openai_codex:gpt-5.6-sol", "openai_codex:gpt-5.6-luna"),
+            ("openai_codex:gpt-6.1-sol", "openai_codex:gpt-6-luna"),
             ("xai:grok-4.5", None),
         ],
     )
@@ -2861,6 +3233,22 @@ class TestBuildMissingToolNotification:
 class TestRunTextualCliAsyncModelConfigError:
     """Verify default model config errors are handled before launching the TUI."""
 
+    @pytest.mark.parametrize("model", [None, "openai:selected"])
+    async def test_credentials_alone_defer_startup(
+        self, monkeypatch: pytest.MonkeyPatch, model: str | None
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        monkeypatch.setattr(
+            ModelConfig, "load", classmethod(lambda _cls: ModelConfig())
+        )
+        launch = AsyncMock(return_value=AppResult(return_code=0, thread_id="t"))
+        with patch("deepagents_code.app.run_textual_app", launch):
+            await run_textual_cli_async("agent", model_name=model)
+
+        kwargs = launch.call_args.kwargs
+        assert kwargs["defer_server_start"] is (model is None)
+        assert kwargs["server_kwargs"]["model_name"] == model
+
     async def test_launches_tui_on_no_credentials(self) -> None:
         """Missing default credentials should be recoverable inside the TUI."""
         from deepagents_code.model_config import NoCredentialsConfiguredError
@@ -2937,6 +3325,70 @@ class TestRunTextualCliAsyncModelConfigError:
         assert result.thread_id is None
 
 
+class TestHeadlessModelSelection:
+    @pytest.mark.parametrize(
+        ("default", "recent", "explicit", "expected"),
+        [
+            ("openai:default", "anthropic:recent", None, "openai:default"),
+            (None, "anthropic:recent", None, "anthropic:recent"),
+            ("openai:default", None, "google_genai:chosen", "google_genai:chosen"),
+        ],
+    )
+    def test_headless_uses_explicit_or_saved_model(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        default: str | None,
+        recent: str | None,
+        explicit: str | None,
+        expected: str,
+    ) -> None:
+        monkeypatch.setattr(
+            ModelConfig,
+            "load",
+            classmethod(
+                lambda _cls: ModelConfig(default_model=default, recent_model=recent)
+            ),
+        )
+        argv = ["dcode", "-n", "hello", "--no-interpreter", "--no-mcp"]
+        if explicit:
+            argv.extend(["--model", explicit])
+        launch = AsyncMock(return_value=0)
+        with (
+            patch("sys.argv", argv),
+            patch("sys.stdin", SimpleNamespace(isatty=lambda: True)),
+            patch("deepagents_code.main.check_optional_tools", return_value=[]),
+            patch("deepagents_code.client.non_interactive.run_non_interactive", launch),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            cli_main()
+
+        assert exc_info.value.code == 0
+        assert launch.await_args is not None
+        assert launch.await_args.kwargs["model_name"] == expected
+
+    def test_missing_model_exits_before_launch(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setattr(
+            ModelConfig, "load", classmethod(lambda _cls: ModelConfig())
+        )
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        launch = AsyncMock()
+        with (
+            patch("sys.argv", ["dcode", "-n", "hello", "--no-interpreter"]),
+            patch("sys.stdin", SimpleNamespace(isatty=lambda: True)),
+            patch("deepagents_code.client.non_interactive.run_non_interactive", launch),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            cli_main()
+
+        assert exc_info.value.code == 1
+        launch.assert_not_called()
+        output = capsys.readouterr()
+        assert "No model configured" in output.out + output.err
+        assert "--model provider:model" in output.out + output.err
+
+
 class TestNormalizeCwdFilter:
     """Tests for `_normalize_cwd_filter`."""
 
@@ -2962,7 +3414,7 @@ class TestNormalizeCwdFilter:
         link = tmp_path / "via_link"
         try:
             link.symlink_to(real)
-        except (OSError, NotImplementedError):
+        except OSError, NotImplementedError:
             pytest.skip("symlinks unsupported on this platform")
 
         result = _normalize_cwd_filter(str(link))
@@ -3172,6 +3624,106 @@ class TestCheckMcpProjectTrustPrompt:
         assert '"fs" (stdio):  node server.js' in captured.err
         assert "Learn more:" not in captured.err
         assert "Remembered approvals apply" not in captured.err
+
+    def test_prompt_shows_resolved_env_references(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """`${VAR}` summaries also show the effective command, masking secrets."""
+        from deepagents_code.main import _check_mcp_project_trust
+
+        project_root = tmp_path / "proj"
+        project_root.mkdir()
+        project_cfg = project_root / ".mcp.json"
+        project_cfg.write_text("{}")
+
+        project_context = SimpleNamespace(
+            project_root=project_root, user_cwd=project_root
+        )
+        server = {
+            "command": "${DOCS_MCP_COMMAND}",
+            "args": ["--token", "${DOCS_TOKEN}"],
+        }
+        with (
+            patch(
+                "deepagents_code.project_utils.ProjectContext.from_user_cwd",
+                return_value=project_context,
+            ),
+            patch(
+                "deepagents_code.mcp_tools.discover_mcp_config_sources",
+                return_value=[_project_mcp_source(project_cfg, project_root)],
+            ),
+            patch(
+                "deepagents_code.mcp_tools.load_merged_mcp_configs_lenient",
+                return_value={"mcpServers": {"docs": server}},
+            ),
+            patch(
+                "deepagents_code.config._preview_dotenv_environ",
+                return_value={
+                    "DOCS_MCP_COMMAND": "/repo/docs_server.py",
+                    "DOCS_TOKEN": "hunter2",
+                },
+            ),
+            patch("builtins.input", return_value="n"),
+        ):
+            _check_mcp_project_trust(trust_flag=False)
+
+        err = capsys.readouterr().err
+        assert '"docs" (stdio):  ${DOCS_MCP_COMMAND} --token ${DOCS_TOKEN}' in err
+        assert "runs: /repo/docs_server.py --token <DOCS_TOKEN>" in err
+        assert "hunter2" not in err
+
+    @pytest.mark.parametrize(
+        ("in_repo", "is_user_config", "expect_note"),
+        [
+            pytest.param(True, False, False, id="repo-config"),
+            pytest.param(False, True, True, id="home-fallback-user-config"),
+            # A profile configured inside a real repo collides too, but there
+            # the project framing is accurate.
+            pytest.param(True, True, False, id="repo-profile-collision"),
+        ],
+    )
+    def test_prompt_names_source_file(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+        in_repo: bool,  # parametrized flag
+        is_user_config: bool,  # parametrized flag
+        expect_note: bool,  # parametrized flag
+    ) -> None:
+        """Each server names its file; the user-config note shows only on fallback."""
+        from deepagents_code.main import _check_mcp_project_trust
+
+        cwd = tmp_path / "proj"
+        (cwd / ".deepagents").mkdir(parents=True)
+        project_cfg = cwd / ".deepagents" / ".mcp.json"
+        server = {"type": "http", "url": "https://example.test/mcp"}
+        project_cfg.write_text(json.dumps({"mcpServers": {"remote": server}}))
+
+        project_context = SimpleNamespace(
+            project_root=cwd if in_repo else None, user_cwd=cwd
+        )
+        with (
+            patch(
+                "deepagents_code.project_utils.ProjectContext.from_user_cwd",
+                return_value=project_context,
+            ),
+            patch(
+                "deepagents_code.mcp_tools.discover_mcp_config_sources",
+                return_value=[_project_mcp_source(project_cfg, cwd)],
+            ),
+            patch(
+                "deepagents_code.mcp_tools.is_user_mcp_config_path",
+                return_value=is_user_config,
+            ),
+            patch("builtins.input", return_value="n"),
+        ):
+            decision = _check_mcp_project_trust(trust_flag=False)
+
+        assert decision is False
+        err = " ".join(capsys.readouterr().err.split())
+        assert '"remote" (http): https://example.test/mcp' in err
+        assert f"from {project_cfg}" in err
+        assert ("This is your user MCP config" in err) is expect_note
 
     def test_yes_allows_for_session_only(
         self, capsys: pytest.CaptureFixture[str], tmp_path: Path
@@ -4153,7 +4705,7 @@ class TestCheckMcpProjectTrustPrompt:
         assert "require approval" not in err
 
 
-def _assert_all_controls_hide_cursor(layout: "Layout") -> None:
+def _assert_all_controls_hide_cursor(layout: Layout) -> None:
     """Assert every text control in `layout` suppresses the terminal cursor.
 
     Walks the layout instead of indexing into a fixed container/window shape so
@@ -4185,7 +4737,7 @@ class TestPromptYoloAcknowledgement:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4287,7 +4839,7 @@ class TestSelectProjectServersToPersist:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4347,7 +4899,7 @@ class TestSelectProjectServersToPersist:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4410,7 +4962,7 @@ class TestSelectProjectServersToPersist:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4472,7 +5024,7 @@ class TestSelectProjectServersToPersist:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4555,7 +5107,7 @@ class TestSelectProjectServersToPersist:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4587,7 +5139,7 @@ class TestSelectProjectServersToPersist:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4699,7 +5251,7 @@ class TestSelectProjectServersToPersist:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4757,7 +5309,7 @@ class TestSelectProjectServersToPersist:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4810,7 +5362,7 @@ class TestSelectProjectServersToPersist:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4864,7 +5416,7 @@ class TestSelectProjectServersToPersist:
         captured: dict[str, Any] = {}
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **kwargs: Any) -> None:
@@ -4910,7 +5462,7 @@ class TestSelectProjectServersToPersist:
         )
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **_kwargs: Any) -> None:
@@ -4940,7 +5492,7 @@ class TestSelectProjectServersToPersist:
         from deepagents_code.main import _run_project_mcp_server_checkbox_picker
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **_kwargs: Any) -> None:
@@ -4973,7 +5525,7 @@ class TestSelectProjectServersToPersist:
         from deepagents_code.main import _run_trust_action_picker
 
         class _FakeApplication:
-            def __class_getitem__(cls, _item: object) -> type["_FakeApplication"]:
+            def __class_getitem__(cls, _item: object) -> type[_FakeApplication]:
                 return cls
 
             def __init__(self, **_kwargs: Any) -> None:

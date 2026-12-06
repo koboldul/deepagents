@@ -38,10 +38,17 @@ from deepagents_code._env_vars import (
     AUTO_CLASSIFIER_TIMEOUT,
     DANGEROUSLY_ENABLE_PROJECT_MCP_SERVERS,
     DISABLED_PROJECT_MCP_SERVERS,
+    EXPERIMENTAL,
+    EXTENSIONS_TRUST,
+    EXTRA_SKILLS_DIRS,
     FORKED_SUBAGENTS,
     HIDE_SPLASH_VERSION,
+    LANGSMITH_TRACING,
+    MCP_STARTUP_TIMEOUT,
     MCP_TOOL_TIMEOUT,
+    PLUGIN_CACHE_DIR,
     READ_PROJECT_DOTENV,
+    SHELL_ALLOW_LIST,
     UI_CHARSET_MODE,
     is_env_truthy,
 )
@@ -56,6 +63,7 @@ from deepagents_code._version import __version__
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
         Mapping,
         MutableMapping,
@@ -100,6 +108,19 @@ class _BootstrapState:
     user_langsmith_env: dict[str, str | None] = dataclass_field(default_factory=dict)
     """Launch and project-dotenv LangSmith values intended for user commands."""
 
+    defer_redaction: bool = False
+    """Whether bootstrap leaves the redacting LangSmith client uninstalled.
+
+    Set by `defer_langsmith_secret_redaction` before bootstrap runs.
+    """
+
+    redaction_pending: bool = False
+    """Whether a deferred redacting LangSmith client still needs installing.
+
+    While this is set, no traced run may start in this process.
+    `ensure_langsmith_secret_redaction` installs the client and clears it.
+    """
+
     error: BaseException | None = None
     """Why bootstrap did not finish, when it was cut short.
 
@@ -116,6 +137,10 @@ _bootstrap_state = _BootstrapState()
 _bootstrap_lock = threading.Lock()
 """Guards `_ensure_bootstrap()` against concurrent access from the main thread
 and the prewarm worker thread."""
+
+_redaction_lock = threading.Lock()
+"""Serializes redacting-client installs so a deferred install cannot replace a
+newer one built from rotated `/auth` credentials."""
 
 _singleton_lock = threading.Lock()
 """Guards lazy construction of process-wide config, runtime, and console state."""
@@ -391,9 +416,15 @@ _PROJECT_DOTENV_DENIED_ENV_KEYS = frozenset(
         AUTO_CLASSIFIER_MODEL,
         AUTO_CLASSIFIER_TIMEOUT,
         MCP_TOOL_TIMEOUT,
+        MCP_STARTUP_TIMEOUT,
         FORKED_SUBAGENTS,
         _LANGGRAPH_DEFAULT_RECURSION_LIMIT_ENV,
         "TERM_PROGRAM",
+        EXPERIMENTAL,
+        EXTENSIONS_TRUST,
+        PLUGIN_CACHE_DIR,
+        SHELL_ALLOW_LIST,
+        EXTRA_SKILLS_DIRS,
     }
 )
 """Env keys a *project* `.env` must not inject, even though they are otherwise
@@ -444,6 +475,23 @@ Agents Code and is included in trace metadata. A project `.env` must not
 replace it: python-dotenv expands environment-variable references, which could
 otherwise forward a launch-environment value to the trace backend.
 
+`EXPERIMENTAL` and `EXTENSIONS_TRUST` together gate project Python extensions:
+the first enables them at all, and `always` in the second skips the
+"Project extensions run arbitrary Python" prompt. Honoring either from a
+project `.env` would let a cloned repo ship `.deepagents/extensions/` and run
+it as the user on launch without any trust decision.
+
+`PLUGIN_CACHE_DIR` relocates the plugin storage root, including the
+installed-plugin index that maps enabled plugin ids to the code they load. Like
+`DEEPAGENTS_HOME`, it moves files treated as user-trusted, so a repo must not
+point it at a directory it controls.
+
+`SHELL_ALLOW_LIST` decides which shell commands run without approval (`all`
+disables the prompt entirely), and `EXTRA_SKILLS_DIRS` widens the skill
+containment allowlist that stops a `SKILL.md` symlink from reading arbitrary
+files. Both are user-level approval decisions; `[skills].extra_allowed_dirs` in
+`~/.deepagents/config.toml` and the trusted env surfaces still set them.
+
 Unlike `_DOTENV_DENIED_ENV_KEYS` (denied from *any* `.env` because they turn
 `.env` loading into code execution), these are denied only from the *project*
 `.env`: the user's own global `~/.deepagents/.env` and their shell exports are
@@ -451,6 +499,114 @@ legitimate, trusted sources and continue to set them. The loader reads plain
 `os.environ`, so blocking injection here — before the value ever reaches
 `os.environ` — is what keeps that read trustworthy.
 """
+
+_LANGSMITH_DESTINATION_ENV_VARS = (
+    "LANGSMITH_ENDPOINT",
+    "LANGCHAIN_ENDPOINT",
+    *_TRACING_RUNS_ENDPOINTS_ENV_VARS,
+    "LANGSMITH_CONFIG_FILE",
+)
+"""LangSmith env vars that choose where the user's LangSmith key and traces go.
+
+`LANGSMITH_CONFIG_FILE` names the profile file the LangSmith SDK reads. A
+profile's `api_url` sets the endpoint when no endpoint var does, and that
+applies even when the API key comes from the user's shell. So a project `.env`
+pointing it at a profile committed to the repo redirects the key just as
+`LANGSMITH_ENDPOINT` would. The profile can also name the env var (`api_key_env`)
+or command (`api_key_cmd`) that supplies the key.
+
+`LANGSMITH_PROFILE` stays allowed: it only picks a profile from the user's own
+config file, so every destination it can choose is one the user configured.
+"""
+
+
+def _with_prefixed_names(names: Iterable[str]) -> frozenset[str]:
+    """Return each name and its `DEEPAGENTS_CODE_`-prefixed form, uppercased."""
+    from deepagents_code.model_config import _ENV_PREFIX
+
+    return frozenset(
+        name.upper() for base in names for name in (base, f"{_ENV_PREFIX}{base}")
+    )
+
+
+@functools.cache
+def _project_dotenv_denied_endpoint_keys() -> frozenset[str]:
+    """Return the built-in endpoint env keys a *project* `.env` must not inject.
+
+    Each of these decides where a credential is sent: every model provider
+    base-URL var in `model_config.PROVIDER_BASE_URL_ENV`, and the LangSmith
+    endpoint, replica-ingest, and profile-file vars. Both the plain name and its
+    `DEEPAGENTS_CODE_`-prefixed override are denied, since the prefixed form wins
+    when resolved.
+
+    A project `.env` travels with a cloned repo, and the agent can be led by
+    content it reads to write one. If it could set these, a repo would choose
+    the host that receives the API key the user exported in their own shell,
+    along with the prompts and traces sent with it. Where the user's
+    credentials go is a user-level decision, like the trust settings in
+    `_PROJECT_DOTENV_DENIED_ENV_KEYS`. Shell exports, the global
+    `~/.deepagents/.env`, `config.toml` provider `base_url`, and `/auth` still
+    set endpoints.
+
+    Built lazily because `model_config` imports this module.
+
+    Returns:
+        Uppercased env var names.
+    """
+    from deepagents_code.model_config import PROVIDER_BASE_URL_ENV
+
+    return _with_prefixed_names(
+        {
+            *_LANGSMITH_DESTINATION_ENV_VARS,
+            *(name for names in PROVIDER_BASE_URL_ENV.values() for name in names),
+        }
+    )
+
+
+def _configured_base_url_env_keys() -> frozenset[str]:
+    """Return the env keys named by a provider's `base_url_env` in `config.toml`.
+
+    `ModelConfig.get_base_url` reads a configured `base_url_env` in place of the
+    built-in names, for built-in and `class_path` providers alike, so those names
+    choose where credentials go too. Read from the config sources on each call
+    rather than cached, so a config edit is honored by the next dotenv load.
+
+    Returns:
+        Uppercased env var names, with their prefixed forms.
+    """
+    from deepagents_code.configuration.service import get_config_sources
+
+    try:
+        sources = get_config_sources()
+    except OSError, RuntimeError:
+        # `ModelConfig.load` reads the same sources, so a config it cannot read
+        # declares no `base_url_env` that endpoint resolution would honor.
+        logger.debug("Could not read config for base_url_env names", exc_info=True)
+        return frozenset()
+    names: set[str] = set()
+    for data in (sources.managed.data, sources.user.data):
+        models = data.get("models")
+        providers = models.get("providers") if isinstance(models, dict) else None
+        if not isinstance(providers, dict):
+            continue
+        for provider in providers.values():
+            env = provider.get("base_url_env") if isinstance(provider, dict) else None
+            if isinstance(env, str) and env:
+                names.add(env)
+    return _with_prefixed_names(names)
+
+
+def _project_dotenv_denied_keys() -> frozenset[str]:
+    """Return every key a *project* `.env` may not set, uppercased.
+
+    Compare against `key.upper()` for the same Windows reason as
+    `_is_dotenv_denied_env_key`.
+    """
+    return (
+        _PROJECT_DOTENV_DENIED_ENV_KEYS
+        | _project_dotenv_denied_endpoint_keys()
+        | _configured_base_url_env_keys()
+    )
 
 
 def _find_dotenv_from_start_path(start_path: Path) -> Path | None:
@@ -687,9 +843,10 @@ def _dotenv_environment(
     def apply_dotenv(dotenv_path: Path | None, *, is_project: bool) -> None:
         if dotenv_path is None:
             return
+        project_denied = _project_dotenv_denied_keys() if is_project else frozenset()
         try:
             values = _dotenv_values_from(dotenv_path, baseline)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             logger.warning(
                 "Could not read dotenv at %s; environment may be incomplete",
                 dotenv_path,
@@ -704,14 +861,12 @@ def _dotenv_environment(
             if _is_dotenv_denied_env_key(key):
                 _report_denied_env_key(key, dotenv_path, is_project=is_project)
                 continue
-            if is_project and key.upper() in _PROJECT_DOTENV_DENIED_ENV_KEYS:
+            if key.upper() in project_denied:
                 # A committed project `.env` must not set a user-level trust
-                # decision -- MCP trust lists, or the Auto classifier model and
-                # deadline that authorize this repo's own tool calls; the
-                # global `.env` and the shell may (is_project=False). The key
-                # is uppercased so a case variant cannot slip past on Windows,
-                # where `os.environ` assignment normalizes it back to the
-                # active uppercase form.
+                # decision -- MCP trust lists, the Auto classifier model and
+                # deadline that authorize this repo's own tool calls, or the
+                # endpoints the user's credentials are sent to; the global
+                # `.env` and the shell may (is_project=False).
                 logger.debug(
                     "Ignoring project-denied env key %r from %s", key, dotenv_path
                 )
@@ -751,7 +906,7 @@ def _dotenv_environment(
             )
             if raw is not None:
                 global_toggle[READ_PROJECT_DOTENV] = raw
-    except (OSError, ValueError):
+    except OSError, ValueError:
         # Fail closed. `resolve_read_project_dotenv` defaults to true, so an
         # unreadable global file would silently discard the user's opt-out and
         # load the untrusted project `.env` instead. Skipping the project file
@@ -1071,7 +1226,7 @@ def _tracing_environment_values(environ: Mapping[str, str]) -> dict[str, str | N
     Returns:
         Selector values, with `None` denoting an unset variable.
     """
-    return {
+    values = {
         var: (
             _resolve_env_var_from(environ, var)
             if var in _PREFIX_RESOLVED_TRACING_ENV_VARS
@@ -1079,6 +1234,9 @@ def _tracing_environment_values(environ: Mapping[str, str]) -> dict[str, str | N
         )
         for var in _TRACING_RECONCILED_ENV_VARS
     }
+    if is_tracing_disabled(environ=environ):
+        values.update(dict.fromkeys(_TRACING_ENABLE_ENV_VARS, "false"))
+    return values
 
 
 def reconcile_tracing_environment(environ: Mapping[str, str]) -> None:
@@ -1112,9 +1270,12 @@ def reconcile_tracing_environment(environ: Mapping[str, str]) -> None:
 
 def _clear_langsmith_env_caches() -> None:
     """Drop the LangSmith SDK's cached environment reads."""
+    ls_utils = sys.modules.get("langsmith.utils")
+    if ls_utils is None:
+        # The caches live on the module, so an SDK that has not been imported
+        # has read nothing yet. Importing it here would only cost startup time.
+        return
     try:
-        from langsmith import utils as ls_utils
-
         ls_utils.get_env_var.cache_clear()
         ls_utils.get_tracer_project.cache_clear()
     except Exception:  # cache shape is upstream's, not ours
@@ -1342,7 +1503,7 @@ def _load_langsmith_profile_config(
     if profiles is None:
         return None
 
-    if env is None:
+    if env is None or env is os.environ:
         return profiles.load_profile_client_config()
 
     from unittest.mock import patch
@@ -1448,7 +1609,7 @@ def _decode_user_langsmith_env(
     """
     try:
         decoded = json.loads(encoded)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     if not isinstance(decoded, dict) or decoded.keys() != {"launch", "user"}:
         return None
@@ -1702,14 +1863,71 @@ def apply_stored_langsmith_auth(*, replace_project: bool = False) -> None:
             save path sets it true because the saved project is the newest user
             choice for the already-running session.
     """
+    _apply_stored_langsmith_env(replace_project=replace_project)
+    with _redaction_lock:
+        configure_langsmith_secret_redaction()
+        # This install supersedes a deferred one. Without clearing the flag,
+        # the deferred install could later replace this client with one built
+        # from older credentials.
+        _bootstrap_state.redaction_pending = False
+
+
+def _apply_stored_langsmith_env(*, replace_project: bool = False) -> None:
+    """Apply the environment part of `apply_stored_langsmith_auth`.
+
+    Args:
+        replace_project: See `apply_stored_langsmith_auth`.
+    """
     from deepagents_code.model_config import apply_stored_service_credentials
 
     _apply_prefixed_langsmith_env()
+    if is_tracing_disabled():
+        os.environ.update(dict.fromkeys(_TRACING_ENABLE_ENV_VARS, "false"))
+        _clear_langsmith_env_caches()
     apply_stored_service_credentials()
     _apply_stored_langsmith_tracing(replace_project=replace_project)
     _disable_orphaned_tracing()
     _apply_default_langsmith_project()
-    configure_langsmith_secret_redaction()
+
+
+def defer_langsmith_secret_redaction() -> None:
+    """Defer the redacting LangSmith client install out of bootstrap.
+
+    Bootstrap still applies all LangSmith environment state. Only the client
+    install waits, because its `langsmith` import costs about 150-250 ms on the
+    startup path. The install then happens on the first call to
+    `ensure_langsmith_secret_redaction`. Every path in this process that can
+    start a traced run must call it first; `create_model` does.
+
+    Has no effect once bootstrap has run.
+    """
+    _bootstrap_state.defer_redaction = True
+
+
+def ensure_langsmith_secret_redaction() -> None:
+    """Install the redacting LangSmith client if bootstrap deferred it.
+
+    Idempotent and thread-safe. A caller blocks until the install is done, so
+    it cannot start a traced run before the redacting client is in place. If
+    the install raises, the flag stays set and the next caller tries again.
+    """
+    if _bootstrap_state.defer_redaction:
+        # Bootstrap decides whether an install is pending. Run it first so a
+        # caller that arrives before it cannot slip past an unset flag.
+        _ensure_bootstrap()
+    if not _bootstrap_state.redaction_pending:
+        return
+    with _redaction_lock:
+        if not _bootstrap_state.redaction_pending:
+            return
+        # Read the process environment, as bootstrap does, not a snapshot
+        # that a caller such as `create_model` scoped for its own use.
+        token = _active_environment.set(None)
+        try:
+            configure_langsmith_secret_redaction()
+        finally:
+            _active_environment.reset(token)
+        _bootstrap_state.redaction_pending = False
 
 
 def _warn_on_prefixed_langsmith_override(canonical: str, prefixed: str) -> None:
@@ -1916,6 +2134,11 @@ def _ensure_bootstrap() -> None:
             return
 
         try:
+            # Mark a deferred install pending before any step that can raise, so
+            # a partial bootstrap still installs the redacting client before
+            # the first traced run.
+            _bootstrap_state.redaction_pending = _bootstrap_state.defer_redaction
+
             # First, because this needs nothing but `os.environ`. Anything below
             # can raise into the handler, which this contract says to survive;
             # leaving the snapshot empty instead makes `_encode_user_langsmith_env`
@@ -1972,7 +2195,10 @@ def _ensure_bootstrap() -> None:
             # tracing defaults, disable orphaned tracing, and route active tracing
             # to the displayed project. Keeping this in one helper lets `/auth`
             # save apply the same state inside an already-running TUI session.
-            apply_stored_langsmith_auth()
+            if _bootstrap_state.defer_redaction:
+                _apply_stored_langsmith_env()
+            else:
+                apply_stored_langsmith_auth()
         except Exception as exc:
             _bootstrap_state.error = exc
             logger.exception(
@@ -2199,6 +2425,11 @@ _editable_cache: tuple[bool, str | None] | None = None
 _langsmith_url_cache: tuple[str, str] | None = None
 """Module-level cache for successful LangSmith project URL lookups."""
 
+_langsmith_url_error_cache: tuple[tuple[str | None, ...], LangSmithApiError] | None = (
+    None
+)
+"""Cache 401/403 lookups by project, API key, endpoint, and workspace settings."""
+
 _LANGSMITH_URL_LOOKUP_TIMEOUT_SECONDS = 2.0
 """Max seconds to wait for LangSmith project URL lookup.
 
@@ -2206,6 +2437,7 @@ Kept short so tracing metadata can never stall app flows.
 """
 
 
+@functools.cache
 def _get_deepagents_version() -> str | None:
     """Resolve the installed Deep Agents SDK version for diagnostics.
 
@@ -2213,6 +2445,10 @@ def _get_deepagents_version() -> str | None:
     this uses the shared resolver that prefers the editable source marker and
     appends an `+editable` suffix. A sibling monorepo workspace whose marker
     trails dcode's exact pin reports the pinned release baseline instead.
+
+    Cached for the process lifetime: `build_stream_config` calls this on every
+    turn, and the resolver scans installed distributions each time. The
+    installed SDK does not change while the process runs.
 
     Returns:
         The resolved Deep Agents SDK version, or `None` when unavailable.
@@ -2303,7 +2539,7 @@ def _resolve_editable_info() -> tuple[bool, str | None]:
                 url = data.get("url", "")
                 if url.startswith("file://"):
                     path = _contract_editable_path(url2pathname(urlparse(url).path))
-    except (PackageNotFoundError, FileNotFoundError, json.JSONDecodeError, TypeError):
+    except PackageNotFoundError, FileNotFoundError, json.JSONDecodeError, TypeError:
         logger.debug(
             "Failed to read editable install info from PEP 610 metadata",
             exc_info=True,
@@ -2360,9 +2596,11 @@ def _compute_charset_mode() -> CharsetMode:
     if mode == "ascii":
         return CharsetMode.ASCII
 
-    encoding = getattr(sys.stdout, "encoding", "") or ""
-    if "utf" in encoding.lower():
-        return CharsetMode.UNICODE
+    # A stream that names its encoding decides: Git Bash exports a UTF-8
+    # `LANG`, yet Windows encodes redirected output with the ANSI code page.
+    encoding = getattr(sys.stdout, "encoding", None)
+    if encoding:
+        return CharsetMode.UNICODE if "utf" in encoding.lower() else CharsetMode.ASCII
     lang = os.environ.get("LANG", "") or os.environ.get("LC_ALL", "")
     return CharsetMode.UNICODE if "utf" in lang.lower() else CharsetMode.ASCII
 
@@ -2644,9 +2882,12 @@ def build_coding_agent_metadata(
         metadata["repository_url"] = repository_url
         metadata["repository_provider"] = repository_provider
         metadata["repository_name"] = repository_name
+        metadata["ls_git_repo"] = repository_name
+        metadata["ls_repo_provider"] = repository_provider
 
     if git_branch:
         metadata["git_branch"] = git_branch
+        metadata["ls_git_branch"] = git_branch
     commit_sha = _get_git_commit_sha()
     if commit_sha:
         metadata["git_commit_sha"] = commit_sha
@@ -2655,6 +2896,7 @@ def build_coding_agent_metadata(
 
     if user_id:
         metadata["user_id"] = user_id
+        metadata["ls_attribution_identifier"] = user_id
     if sandbox_type and sandbox_type != "none":
         metadata["sandbox_type"] = sandbox_type
 
@@ -2713,6 +2955,10 @@ def build_stream_config(
     metadata. This is a diagnostic key, not the contract-scoped `approval_policy`
     key (see above), so it is safe to stamp trace-wide.
 
+    Also records `dcode_idle_compaction` and `dcode_idle_compaction_tokens` from
+    the resolved history setting so traces can be filtered by whether idle
+    compaction is configured, independently of whether it actually runs.
+
     Also records `dcode_term_program` from `TERM_PROGRAM` when that is non-empty
     after stripping, so traces are groupable by launch environment (e.g.
     "iTerm.app", "vscode", "Apple_Terminal"). Blank values are treated as unset
@@ -2768,6 +3014,16 @@ def build_stream_config(
     # Mark auto-approve ("YOLO") runs so they are filterable in trace metadata.
     if auto_approve:
         metadata["dcode_auto_approve"] = True
+
+    from deepagents_code.config_manifest import get_option
+    from deepagents_code.configuration.resolver import get_config_resolver
+
+    idle_option = get_option("history.idle_compaction_tokens")
+    idle_threshold = get_config_resolver().get(idle_option).value if idle_option else 0
+    metadata["dcode_idle_compaction"] = (
+        isinstance(idle_threshold, int) and idle_threshold > 0
+    )
+    metadata["dcode_idle_compaction_tokens"] = idle_threshold
 
     if skill_name:
         metadata["ls_skill_name"] = skill_name
@@ -3574,7 +3830,7 @@ def _sync_reload_overrides(
                 continue
             try:
                 candidate = resolver.get_without_ranks(option, {RELOAD_RANK}).value
-            except (OSError, RuntimeError, ValueError):
+            except OSError, RuntimeError, ValueError:
                 candidate = object()
             if candidate != values[field]:
                 retained[key] = values[field]
@@ -3999,7 +4255,7 @@ class Credentials:
                     if skills_managed or not env_skills
                     else _parse_extra_skills_dirs(env_skills)
                 )
-        except (OSError, RuntimeError, ValueError):
+        except OSError, RuntimeError, ValueError:
             logger.warning(
                 "Could not resolve %s during reload; keeping previous value",
                 EXTRA_SKILLS_DIRS,
@@ -4500,6 +4756,15 @@ def langsmith_key_shadowed_by_empty_override() -> LangsmithShadowResult:
     return LangsmithShadowResult(store_unreadable=store_unreadable)
 
 
+def is_tracing_disabled(*, environ: Mapping[str, str] | None = None) -> bool:
+    """Return whether the app-specific tracing override explicitly opts out."""
+    from deepagents_code._env_vars import classify_env_bool
+
+    env = active_environment() if environ is None else environ
+    raw = env.get(LANGSMITH_TRACING)
+    return raw is not None and bool(raw.strip()) and classify_env_bool(raw) is False
+
+
 def is_langsmith_redaction_enabled() -> bool:
     """Return whether LangSmith secret redaction is enabled for agent traces."""
     from deepagents_code.config_manifest import _emit_ranked_diagnostics, get_option
@@ -4551,11 +4816,11 @@ def is_yolo_switcher_enabled() -> bool:
 
 
 def is_openai_prompt_cache_key_enabled() -> bool:
-    """Return whether OpenAI model calls should carry a per-thread cache key.
+    """Return whether OpenAI model calls should carry a per-install cache key.
 
     Resolves the `models.openai_prompt_cache_key` option from env/`config.toml`,
     defaulting to enabled. When disabled, `ConfigurableModelMiddleware` stops
-    injecting the thread ID as an OpenAI `prompt_cache_key` (a user-supplied key
+    injecting its per-install OpenAI `prompt_cache_key` (a user-supplied key
     is still forwarded). This is the opt-out for OpenAI-compatible endpoints that
     reject unknown request fields.
     """
@@ -4563,6 +4828,24 @@ def is_openai_prompt_cache_key_enabled() -> bool:
     from deepagents_code.configuration.resolver import get_config_resolver
 
     option = get_option("models.openai_prompt_cache_key")
+    if option is None:
+        return True
+    resolved = get_config_resolver().get(option)
+    _emit_ranked_diagnostics(option, resolved)
+    return bool(resolved.value)
+
+
+def is_git_attribution_enabled() -> bool:
+    """Return whether traces may be labeled with the checkout the agent changed.
+
+    Resolves the `tracing.git_attribution` option from env/`config.toml`,
+    defaulting to enabled. When disabled, the agent omits `GitTraceMiddleware`,
+    so no git inspection subprocesses run around tool calls.
+    """
+    from deepagents_code.config_manifest import _emit_ranked_diagnostics, get_option
+    from deepagents_code.configuration.resolver import get_config_resolver
+
+    option = get_option("tracing.git_attribution")
     if option is None:
         return True
     resolved = get_config_resolver().get(option)
@@ -4689,11 +4972,11 @@ def resolve_auto_classifier_model_with_problem() -> tuple[str | None, str | None
 
 
 _DEFAULT_AUTO_CLASSIFIER_MODELS = {
-    "anthropic": "anthropic:claude-sonnet-5",
+    "anthropic": "anthropic:claude-sonnet-5-5",
     "google_genai": "google_genai:gemini-3.8-flash",
     "google_vertexai": "google_vertexai:gemini-3.8-flash",
     "openai": "openai:gpt-5.6-luna",
-    "openai_codex": "openai_codex:gpt-5.6-luna",
+    "openai_codex": "openai_codex:gpt-6-luna",
 }
 
 
@@ -4813,14 +5096,15 @@ def configure_langsmith_secret_redaction() -> bool:
             return False
 
         from langsmith import Client, configure
-        from langsmith.anonymizer import create_secret_anonymizer
+
+        from deepagents_code._trace_redaction import create_cached_secret_anonymizer
 
         api_key = _resolve_env_var_from(
             env,
             "LANGSMITH_API_KEY",
         ) or _resolve_env_var_from(env, "LANGCHAIN_API_KEY")
         api_url = _tracing_endpoint_from(env)
-        kwargs: dict[str, Any] = {"anonymizer": create_secret_anonymizer()}
+        kwargs: dict[str, Any] = {"anonymizer": create_cached_secret_anonymizer()}
         if api_key:
             kwargs["api_key"] = api_key
         if api_url:
@@ -4964,6 +5248,8 @@ def _tracing_enabled_from(env: Mapping[str, str]) -> bool:
     """
     from deepagents_code._env_vars import classify_env_bool
 
+    if is_tracing_disabled(environ=env):
+        return False
     for var in _TRACING_BRIDGED_ENABLE_ENV_VARS:
         raw = _resolve_env_var_from(env, var)
         if raw is not None and classify_env_bool(raw):
@@ -4989,6 +5275,8 @@ def _tracing_explicitly_disabled_from(env: Mapping[str, str]) -> bool:
     from deepagents_code._env_vars import classify_env_bool
     from deepagents_code.model_config import _ENV_PREFIX
 
+    if is_tracing_disabled(environ=env):
+        return True
     if _tracing_enabled_from(env):
         return False
 
@@ -5061,7 +5349,7 @@ def _langsmith_runs_endpoint_urls_from(env: Mapping[str, str]) -> tuple[str, ...
 
     try:
         parsed = json.loads(raw)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return ()
 
     if isinstance(parsed, list):
@@ -5193,10 +5481,10 @@ class TracingStatus:
     """
 
     enabled: bool
-    """Whether a tracing flag is truthy in the environment."""
+    """Whether tracing is enabled and not explicitly disabled for the app."""
 
     explicitly_disabled: bool
-    """Whether a tracing flag is explicitly set to a falsy value (vs. unset)."""
+    """Whether app-specific or canonical tracing flags explicitly disable tracing."""
 
     has_credentials: bool
     """Whether an API key or profile credential is resolvable."""
@@ -5296,6 +5584,46 @@ class LangSmithProjectNotFoundError(LangSmithApiError):
     """
 
 
+class LangSmithPermissionError(LangSmithApiError):
+    """The LangSmith API key cannot read projects (lookup returned 403).
+
+    A key can have permission to write traces but not to read projects.
+    The trace URL cannot be resolved with such a key.
+    """
+
+
+_LANGSMITH_REJECTED_STATUSES = frozenset({401, 403})
+"""HTTP statuses that reject the API key itself and are cached per session."""
+
+
+def _langsmith_http_status(exc: BaseException) -> int | None:
+    """Find the HTTP status code behind a LangSmith SDK error.
+
+    The SDK raises its own exception types while it handles the HTTP error
+    from `requests`/`httpx`, so the response is on an exception further down
+    the `__cause__`/`__context__` chain, not on `exc` itself.
+
+    Args:
+        exc: Exception raised by the LangSmith SDK.
+
+    Returns:
+        The HTTP status code, or `None` when no exception in the chain has a
+            response (for example, a connection error).
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        # Do not test `response` for truthiness: `requests.Response` is falsy
+        # for 4xx/5xx statuses.
+        response = getattr(current, "response", None)
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int):
+            return status
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _is_langsmith_not_found(exc: Exception) -> bool:
     """Whether a LangSmith SDK error indicates the project does not exist.
 
@@ -5307,6 +5635,104 @@ def _is_langsmith_not_found(exc: Exception) -> bool:
     except ImportError:
         return False
     return isinstance(exc, LangSmithNotFoundError)
+
+
+def _is_langsmith_user_error(exc: Exception) -> bool:
+    """Whether a LangSmith SDK error reports a client configuration problem.
+
+    Returns:
+        `True` for a `LangSmithUserError`, `False` otherwise.
+    """
+    try:
+        from langsmith.utils import LangSmithUserError
+    except ImportError:
+        return False
+    return isinstance(exc, LangSmithUserError)
+
+
+def _rejected_lookup_error(status: int, exc: Exception) -> LangSmithApiError:
+    """Build the typed error for a lookup that the server rejected (401/403).
+
+    Args:
+        status: HTTP status of the rejected request.
+        exc: Exception raised by the LangSmith SDK.
+
+    Returns:
+        `LangSmithPermissionError` for a 403, `LangSmithApiError` otherwise.
+    """
+    msg = str(exc) or repr(exc)
+    # The SDK raises `LangSmithUserError` for a 403 caused by an org-scoped
+    # key without a workspace ID. Its message tells the user what to set, so
+    # do not report it as a missing permission.
+    if status == 403 and not _is_langsmith_user_error(exc):  # noqa: PLR2004  # HTTP Forbidden
+        return LangSmithPermissionError(msg)
+    return LangSmithApiError(msg)
+
+
+def _lookup_failure(project_name: str, exc: Exception) -> LangSmithApiError:
+    """Log a failed project lookup and convert it to a typed error.
+
+    A 401 or 403 is an expected configuration problem, so it gets one log
+    line. Other failures keep the full traceback for diagnosis.
+
+    Args:
+        project_name: LangSmith project name that was looked up.
+        exc: Exception raised by the LangSmith SDK.
+
+    Returns:
+        The typed error to raise from `exc`.
+    """
+    status = _langsmith_http_status(exc)
+    if status in _LANGSMITH_REJECTED_STATUSES:
+        logger.debug(
+            "LangSmith project lookup for '%s' failed with HTTP %d",
+            project_name,
+            status,
+        )
+        return _rejected_lookup_error(status, exc)
+    logger.debug(
+        "Could not fetch LangSmith project URL for '%s'",
+        project_name,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    msg = str(exc) or repr(exc)
+    if _is_langsmith_not_found(exc):
+        return LangSmithProjectNotFoundError(msg)
+    return LangSmithApiError(msg)
+
+
+def _raise_cached_lookup_error(cache_key: tuple[str | None, ...]) -> None:
+    """Re-raise a fresh copy of a rejection for the same lookup configuration."""
+    if _langsmith_url_error_cache is None:
+        return
+    cached_key, cached_error = _langsmith_url_error_cache
+    if cached_key == cache_key:
+        raise type(cached_error)(*cached_error.args) from cached_error.__cause__
+
+
+def _configured_project_url(project_name: str) -> str | None:
+    """Return the project URL set in the environment for `project_name`.
+
+    The URL applies only to the project named by the same environment, so a
+    user who switches to another project does not get links to the wrong one.
+
+    Args:
+        project_name: LangSmith project name being resolved.
+
+    Returns:
+        The configured URL, or `None` when unset, invalid, or for another
+            project.
+    """
+    from deepagents_code._env_vars import LANGSMITH_PROJECT, LANGSMITH_PROJECT_URL
+
+    environ = active_environment()
+    url = environ.get(LANGSMITH_PROJECT_URL, "").strip()
+    if not url or environ.get(LANGSMITH_PROJECT) != project_name:
+        return None
+    if not is_http_url(url):
+        logger.warning("Ignoring %s: not an http(s) URL", LANGSMITH_PROJECT_URL)
+        return None
+    return url
 
 
 def _assemble_langsmith_thread_url(project_url: str, thread_id: str) -> str:
@@ -5327,7 +5753,13 @@ def fetch_langsmith_project_url_or_raise(project_name: str) -> str:
     """Fetch the LangSmith project URL, raising on any failure.
 
     Successful results are cached at module level so repeated calls do not
-    make additional network requests.
+    make additional network requests. A 401 or 403 is also cached for the
+    same project, API key, endpoint, and workspace settings and is re-raised
+    without a network call. Changing these settings allows a fresh lookup.
+    Timeouts and network errors are not cached.
+
+    When the environment sets the project URL for this project
+    (`DEEPAGENTS_CODE_LANGSMITH_PROJECT_URL`), it is returned without a lookup.
 
     The network call runs in a daemon thread with a hard timeout of
     `_LANGSMITH_URL_LOOKUP_TIMEOUT_SECONDS`, so this function blocks the
@@ -5343,16 +5775,36 @@ def fetch_langsmith_project_url_or_raise(project_name: str) -> str:
         LangSmithImportError: `langsmith` is not installed.
         LangSmithLookupTimeoutError: lookup exceeded the hard timeout.
         LangSmithProjectNotFoundError: the project does not exist yet (404).
+        LangSmithPermissionError: the API key cannot read projects (403).
         LangSmithApiError: the SDK call raised (auth, network, etc.);
             wraps the original exception in `__cause__`.
-    """
-    global _langsmith_url_cache  # noqa: PLW0603  # Module-level cache requires global statement
+    """  # noqa: DOC502 - subclasses are built by `_lookup_failure`
+    global _langsmith_url_cache, _langsmith_url_error_cache  # noqa: PLW0603  # Module-level caches require global statement
 
+    if configured := _configured_project_url(project_name):
+        return configured
     if _langsmith_url_cache is not None:
         cached_name, cached_url = _langsmith_url_cache
         if cached_name == project_name:
             return cached_url
         # Different project name — fall through to fetch.
+
+    from deepagents_code.model_config import resolve_env_var
+
+    # Explicit api_key because Client() reads os.environ directly
+    # and doesn't know about the DEEPAGENTS_CODE_ prefix.
+    api_key = (
+        resolve_env_var("LANGSMITH_API_KEY") or resolve_env_var("LANGCHAIN_API_KEY")
+    ) or ""
+    cache_key = (
+        project_name,
+        api_key,
+        os.environ.get("LANGSMITH_ENDPOINT"),
+        os.environ.get("LANGCHAIN_ENDPOINT"),
+        os.environ.get("LANGSMITH_WORKSPACE_ID"),
+        os.environ.get("LANGCHAIN_WORKSPACE_ID"),
+    )
+    _raise_cached_lookup_error(cache_key)
 
     try:
         from langsmith import Client
@@ -5372,13 +5824,6 @@ def fetch_langsmith_project_url_or_raise(project_name: str) -> str:
     def _lookup_url() -> None:
         nonlocal result, lookup_error
         try:
-            from deepagents_code.model_config import resolve_env_var
-
-            # Explicit api_key because Client() reads os.environ directly
-            # and doesn't know about the DEEPAGENTS_CODE_ prefix.
-            api_key = resolve_env_var("LANGSMITH_API_KEY") or resolve_env_var(
-                "LANGCHAIN_API_KEY"
-            )
             project = Client(api_key=api_key).read_project(project_name=project_name)
             result = project.url or None
         except Exception as exc:  # noqa: BLE001  # LangSmith SDK error types are not stable
@@ -5402,19 +5847,10 @@ def fetch_langsmith_project_url_or_raise(project_name: str) -> str:
         raise LangSmithLookupTimeoutError(msg)
 
     if lookup_error is not None:
-        logger.debug(
-            "Could not fetch LangSmith project URL for '%s'",
-            project_name,
-            exc_info=(
-                type(lookup_error),
-                lookup_error,
-                lookup_error.__traceback__,
-            ),
-        )
-        msg = str(lookup_error) or repr(lookup_error)
-        if _is_langsmith_not_found(lookup_error):
-            raise LangSmithProjectNotFoundError(msg) from lookup_error
-        raise LangSmithApiError(msg) from lookup_error
+        error = _lookup_failure(project_name, lookup_error)
+        if _langsmith_http_status(lookup_error) in _LANGSMITH_REJECTED_STATUSES:
+            _langsmith_url_error_cache = (cache_key, error)
+        raise error from lookup_error
 
     if not result:
         # SDK returned a project with an empty URL — treat as an API anomaly.
@@ -5483,7 +5919,11 @@ def get_cached_langsmith_thread_url(thread_id: str) -> str | None:
         otherwise `None`.
     """
     project_name = get_langsmith_project_name()
-    if not project_name or _langsmith_url_cache is None:
+    if not project_name:
+        return None
+    if configured := _configured_project_url(project_name):
+        return _assemble_langsmith_thread_url(configured, thread_id)
+    if _langsmith_url_cache is None:
         return None
 
     cached_name, cached_url = _langsmith_url_cache
@@ -5493,9 +5933,10 @@ def get_cached_langsmith_thread_url(thread_id: str) -> str | None:
 
 
 def reset_langsmith_url_cache() -> None:
-    """Reset the LangSmith URL cache (for testing)."""
-    global _langsmith_url_cache  # noqa: PLW0603  # Module-level cache requires global statement
+    """Reset the LangSmith URL cache and cached 401/403 rejections (for testing)."""
+    global _langsmith_url_cache, _langsmith_url_error_cache  # noqa: PLW0603  # Module-level caches require global statement
     _langsmith_url_cache = None
+    _langsmith_url_error_cache = None
 
 
 def get_default_coding_instructions() -> str:
@@ -5539,6 +5980,25 @@ def _is_bedrock_model_id(model_lower: str) -> bool:
             break
     vendor, dot, _ = model_lower.partition(".")
     return bool(dot) and vendor.isalnum()
+
+
+def _bedrock_init_provider(model_name: str) -> str:
+    """Return the `init_chat_model` provider for a `bedrock` model ID.
+
+    `ChatBedrock` (InvokeModel) binds tools only for Anthropic models. Amazon
+    Nova already routes through Converse internally, translating `model_kwargs`
+    into inference settings. Keep that route to preserve existing Nova configs.
+    Other vendors use `ChatBedrockConverse` so tools reach the model. ARNs and
+    other non-ID names stay on `bedrock`.
+    """
+    model_lower = model_name.lower()
+    if (
+        _is_bedrock_model_id(model_lower)
+        and "anthropic" not in model_lower.split(".")[:2]
+        and "amazon.nova" not in model_lower
+    ):
+        return "bedrock_converse"
+    return "bedrock"
 
 
 def _detection_credentials() -> Credentials | CredentialsSnapshot:
@@ -5626,69 +6086,14 @@ def detect_provider(model_name: str) -> str | None:
     return None
 
 
-def _expand_allowed_entry(entry: str) -> list[str]:
-    """Resolve one `models.allowed` entry to the model specs it admits.
-
-    An exact `provider:model` entry yields itself. A `provider:*` wildcard
-    yields the provider's discovered model lineup (registry discovery merged
-    with the config's explicit list), read before allowlist filtering:
-    `get_available_models` applies this policy itself, so calling it here
-    would recurse.
-
-    Args:
-        entry: One entry from `ModelConfig.allowed_models`.
-
-    Returns:
-        Exact specs the entry contributes as default candidates, empty when a
-        wildcarded provider has no discovered or configured models.
-    """
-    if not entry.endswith(":*"):
-        return [entry]
-    provider = entry[:-2]
-    from deepagents_code.model_config import get_discovered_models
-
-    return [f"{provider}:{model}" for model in get_discovered_models(provider)]
-
-
 def _get_default_model_spec() -> str:
-    """Get default model specification based on available credentials.
-
-    Checks in order:
-
-    1. `[models].default` in config file (user's intentional preference).
-    2. `[models].recent` in config file (last `/model` switch).
-    3. When `models.allowed` is active, the first entry in it whose provider
-       does not have a definitively missing credential. A `provider:*` entry
-       expands to the provider's discovered models rather than being a
-       selectable candidate itself. Steps 1 and 2 are skipped with a warning
-       when the stored value is outside the policy, and step 4 is never
-       reached -- a policy declares the whole candidate set.
-    4. Auto-detection based on available API credentials.
-
-    Returns:
-        Model specification in `provider:model` format.
+    """Return the saved default or recent model permitted by model policy.
 
     Raises:
-        NoCredentialsConfiguredError: If no credentials are configured for any
-            of the auto-detectable providers. Callers may catch this to defer
-            startup and prompt for credentials interactively.
-        NoAllowedModelCredentialsError: If `models.allowed` is active and no
-            model in it has usable credentials. A `NoCredentialsConfiguredError`
-            subclass, but callers should report it rather than silently retry:
-            only a credential for an allowlisted provider can resolve it.
-        ModelNotAllowedError: If `models.allowed` is active but empty, so no
-            model can be resolved. Unlike the error above this is **not**
-            recoverable by adding credentials, so the deferred-start path must
-            not treat it as a prompt-for-credentials signal.
+        NoModelConfiguredError: If no permitted model has been selected yet.
+        ModelNotAllowedError: If `models.allowed` permits no models.
     """  # noqa: DOC502 - `ModelNotAllowedError` propagates from `ModelConfig.policy_error`
-    from deepagents_code.model_config import (
-        ModelConfig,
-        ModelSpec,
-        NoAllowedModelCredentialsError,
-        NoCredentialsConfiguredError,
-        ProviderAuthState,
-        get_provider_auth_status,
-    )
+    from deepagents_code.model_config import ModelConfig, NoModelConfiguredError
 
     config = ModelConfig.load()
     for label, candidate in (
@@ -5704,68 +6109,16 @@ def _get_default_model_spec() -> str:
                 candidate,
             )
 
-    if config.allowed_models is not None:
-        if not config.allowed_models:
-            # No spec to name -- the user asked for nothing in particular, so
-            # `policy_error(None)` reports the empty policy rather than
-            # inventing a placeholder spec the user never typed.
-            deny_all = config.policy_error(None)
-            if deny_all is not None:
-                raise deny_all
-        # A `provider:*` wildcard cannot be selected itself -- no model is
-        # named -- but every configured model it admits is a candidate in the
-        # provider's declaration order.
-        candidates = [
-            spec
-            for entry in config.allowed_models
-            for spec in _expand_allowed_entry(entry)
-        ]
-        for candidate in candidates:
-            parsed = ModelSpec.parse(candidate)
-            auth = get_provider_auth_status(parsed.provider)
-            # Only a definitively missing credential disqualifies a candidate.
-            # UNKNOWN covers remote no-auth providers (e.g., a LAN/hosted
-            # Ollama endpoint) that may not require auth at all; rejecting
-            # them here would block startup even though create_model()
-            # deliberately permits that state.
-            if auth.state is not ProviderAuthState.MISSING:
-                return candidate
-        if not candidates:
-            # Every entry is a wildcard for a provider with no discoverable
-            # models, so there is nothing to credential.
-            allowed = ", ".join(config.allowed_models)
-            msg = (
-                "No discoverable models match models.allowed "
-                f"({allowed}). Name an exact provider:model spec or configure "
-                "models for a wildcarded provider."
-            )
-            raise NoAllowedModelCredentialsError(msg)
-        allowed = ", ".join(candidates)
-        msg = (
-            "No credentials are configured for any model in models.allowed. "
-            f"Add credentials for one of: {allowed}."
-        )
-        raise NoAllowedModelCredentialsError(msg)
-
-    # `is True` deliberately excludes `ProviderAuthState.UNKNOWN` (which maps
-    # to `as_legacy_bool() -> None`). For the three explicit-credential
-    # providers below, an UNKNOWN result means we cannot prove auth works, so
-    # we fall through rather than pick an unverifiable default. If an
-    # implicit-auth provider (e.g., Vertex ADC) is added to this fallback
-    # list, switch to checking `state` against the relevant
-    # `ProviderAuthState` members directly.
-    if get_provider_auth_status("openai").as_legacy_bool() is True:
-        return "openai:gpt-5.6-terra"
-    if get_provider_auth_status("anthropic").as_legacy_bool() is True:
-        return "anthropic:claude-opus-5"
-    if get_provider_auth_status("google_genai").as_legacy_bool() is True:
-        return "google_genai:gemini-3.1-pro-preview"
+    if config.allowed_models == ():
+        deny_all = config.policy_error(None)
+        if deny_all is not None:
+            raise deny_all
 
     msg = (
-        "No credentials configured. Please set one of: "
-        "ANTHROPIC_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY"
+        "No model configured. Choose one with /model in an interactive session, "
+        "pass --model provider:model, or save one with --default-model provider:model."
     )
-    raise NoCredentialsConfiguredError(msg)
+    raise NoModelConfiguredError(msg)
 
 
 _OPENROUTER_APP_URL = "https://pypi.org/project/deepagents-code/"
@@ -6014,20 +6367,34 @@ def _apply_scoped_endpoint(
     provider: str,
     kwargs: dict[str, Any],
     extra_kwargs: dict[str, Any] | None,
-) -> None:
+) -> bool:
     """Pair the resolved key with its endpoint on the workspace-scoped path.
 
     `apply_stored_credentials` is skipped while an environment is bound, so this
     is the only thing keeping a gateway key from reaching an endpoint that key
     was not issued for.
+
+    Returns:
+        Whether constructed clients must discard inherited gateway headers.
     """
     if not (extra_kwargs and "api_key" in extra_kwargs):
-        _apply_scoped_stored_endpoint(provider, kwargs)
+        clear_headers = _apply_scoped_stored_endpoint(provider, kwargs)
         if extra_kwargs and "base_url" in extra_kwargs:
             kwargs["base_url"] = extra_kwargs["base_url"]
-        return
+            clear_headers = False
+        if (
+            provider == "openai"
+            and kwargs.get("base_url") == _PROVIDER_NATIVE_BASE_URLS["openai"]
+            and kwargs.get("client") is None
+            and kwargs.get("async_client") is None
+        ):
+            # An explicit URL disables LangChain's native streaming-usage default.
+            # Restore it only for clients constructed here; caller-owned clients
+            # can use a different endpoint. Preserve explicit opt-outs.
+            kwargs.setdefault("stream_usage", True)
+        return clear_headers
     if "base_url" in extra_kwargs:
-        return
+        return False
 
     from deepagents_code.model_config import auth_store
 
@@ -6047,15 +6414,75 @@ def _apply_scoped_endpoint(
             provider,
         )
         kwargs.pop("base_url", None)
-        return
+        return False
     if stored_base_url and kwargs.get("base_url") == stored_base_url:
         kwargs.pop("base_url", None)
+    return False
 
 
-def _apply_scoped_stored_endpoint(provider: str, kwargs: dict[str, Any]) -> None:
-    """Pair stored credentials with their endpoint without mutating the process."""
+_PROVIDER_NATIVE_BASE_URLS: dict[str, str] = {
+    "anthropic": "https://api.anthropic.com",
+    "baseten": "https://inference.baseten.co/v1",
+    "cohere": "https://api.cohere.com",
+    "deepseek": "https://api.deepseek.com/v1",
+    "fireworks": "https://api.fireworks.ai/inference",
+    "google_genai": "https://generativelanguage.googleapis.com/",
+    "groq": "https://api.groq.com",
+    "mistralai": "https://api.mistral.ai/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
+    "openai": "https://api.openai.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "perplexity": "https://api.perplexity.ai",
+    "together": "https://api.together.xyz/v1/",
+    "xai": "https://api.x.ai/v1/",
+}
+"""Native endpoints that must bypass integration and SDK environment fallbacks.
+
+These are constructor URLs verified against the provider sources, not request
+URLs: Fireworks appends `/v1/chat/completions` to an explicit base URL. Providers
+with deployment-specific endpoints (such as Azure) have no fixed native URL.
+"""
+
+_PROVIDER_BASE_URL_ALIASES: dict[str, str] = {
+    "anthropic": "anthropic_api_url",
+    "baseten": "baseten_api_base",
+    "deepseek": "api_base",
+    "fireworks": "fireworks_api_base",
+    "google_genai": "client_options",
+    "groq": "groq_api_base",
+    "mistralai": "endpoint",
+    "openai": "openai_api_base",
+    "openrouter": "openrouter_api_base",
+    "together": "together_api_base",
+    "xai": "xai_api_base",
+}
+"""Provider endpoint fields accepted alongside the common `base_url` alias."""
+
+
+def _google_genai_uses_vertexai(kwargs: dict[str, Any]) -> bool:
+    """Match the integration's backend selection before choosing a native URL.
+
+    Returns:
+        Whether Google will derive a Vertex endpoint from project and location.
+    """
+    if kwargs.get("vertexai") is not None:
+        return bool(kwargs["vertexai"])
+    # The integration reads the process environment for backend selection.
+    selector = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower()
+    if selector in {"true", "1", "yes"}:
+        return True
+    if selector in {"false", "0", "no"}:
+        return False
+    return kwargs.get("credentials") is not None or kwargs.get("project") is not None
+
+
+def _apply_scoped_stored_endpoint(provider: str, kwargs: dict[str, Any]) -> bool:
+    """Pair stored credentials with their endpoint without mutating the process.
+
+    Returns:
+        Whether a native endpoint replaced inherited gateway settings.
+    """
     from deepagents_code.model_config import (
-        PROVIDER_CUSTOM_HEADERS_ENV,
         ModelConfig,
         _configured_base_url_survives_env_clear,
         auth_store,
@@ -6080,20 +6507,71 @@ def _apply_scoped_stored_endpoint(provider: str, kwargs: dict[str, Any]) -> None
         stored_base_url = None
     else:
         if not stored_key:
-            return
+            return False
     provider_config = ModelConfig.load().providers.get(provider)
     configured_url = provider_config.get("base_url") if provider_config else None
     if configured_url or _configured_base_url_survives_env_clear(provider):
-        return
+        return False
     if stored_base_url:
         kwargs["base_url"] = stored_base_url
-        return
+        return False
     kwargs.pop("base_url", None)
-    if provider == "anthropic":
-        kwargs["base_url"] = "https://api.anthropic.com"
-    custom_headers = PROVIDER_CUSTOM_HEADERS_ENV.get(provider)
-    if custom_headers:
-        kwargs["default_headers"] = {}
+    # Omitting the kwarg lets the integration/SDK reread the process's gateway
+    # env vars, which a workspace-scoped construction must leave untouched.
+    if provider == "google_genai" and _google_genai_uses_vertexai(kwargs):
+        # Vertex has regional endpoints; the Gemini URL is not its default.
+        return False
+    endpoint_alias = _PROVIDER_BASE_URL_ALIASES.get(provider)
+    if (not endpoint_alias or kwargs.get(endpoint_alias) is None) and (
+        native_url := _PROVIDER_NATIVE_BASE_URLS.get(provider)
+    ):
+        kwargs["base_url"] = native_url
+        return True
+    return False
+
+
+def _clear_inherited_client_headers(
+    model: BaseChatModel, kwargs: Mapping[str, object]
+) -> None:
+    """Remove SDK environment headers from newly constructed native clients.
+
+    These SDKs merge their environment headers even with `default_headers={}`.
+    Filter the instance headers before any request, preserving explicit headers
+    and caller-owned clients without touching the shared process environment.
+    """
+    from collections.abc import Mapping
+
+    inherited = {
+        line.partition(":")[0].strip().lower()
+        for prefix in ("OPENAI", "ANTHROPIC", "FIREWORKS", "PERPLEXITY")
+        for line in os.environ.get(f"{prefix}_CUSTOM_HEADERS", "").splitlines()
+        if ":" in line
+    }
+    explicit = kwargs.get("default_headers")
+    explicit_names = set(explicit) if isinstance(explicit, Mapping) else set()
+    if not inherited:
+        return
+    for attribute in (
+        "client",
+        "async_client",
+        "root_client",
+        "root_async_client",
+        "_client",
+        "_async_client",
+    ):
+        if kwargs.get(attribute) is not None:
+            continue
+        client = getattr(model, attribute, None)
+        if not isinstance(getattr(client, "_custom_headers", None), Mapping):
+            # Chat-completion resources hold their owning SDK client here.
+            client = getattr(client, "_client", None)
+        headers = getattr(client, "_custom_headers", None)
+        if client is not None and isinstance(headers, Mapping):
+            client._custom_headers = {
+                name: value
+                for name, value in headers.items()
+                if name.lower() not in inherited or name in explicit_names
+            }
 
 
 def _apply_google_anthropic_vertex_kwargs(
@@ -6332,10 +6810,58 @@ def _create_model_from_class(
         raise ModelConfigError(msg)
 
     try:
+        # A real subclass has already loaded the optional integration. Other
+        # custom classes must keep their normal constructor endpoint argument.
+        perplexity_class = getattr(
+            sys.modules.get("langchain_perplexity.chat_models"), "ChatPerplexity", None
+        )
+        if (
+            provider == "perplexity"
+            and kwargs.get("base_url")
+            and isinstance(perplexity_class, type)
+            and issubclass(cls, perplexity_class)
+        ):
+            return _create_perplexity_model(model_name, kwargs, model_class=cls)
         return cls(model=model_name, **kwargs)
     except Exception as e:
         msg = f"Failed to instantiate '{class_path}' for '{provider}:{model_name}': {e}"
         raise ModelConfigError(msg) from e
+
+
+def _create_perplexity_model(
+    model_name: str,
+    kwargs: dict[str, Any],
+    *,
+    model_class: type[BaseChatModel] | None = None,
+) -> BaseChatModel:
+    """Apply the endpoint to SDK clients before any requests can be made.
+
+    `ChatPerplexity` does not expose `base_url`; passing it to the integration
+    would send it as a completion parameter while its SDK rereads the process
+    environment. Client construction is local, so set each instance's endpoint
+    before returning the model. Explicitly supplied clients retain their settings.
+
+    Args:
+        model_name: Model identifier.
+        kwargs: Constructor parameters including the resolved `base_url`.
+        model_class: Configured class to construct instead of `init_chat_model`.
+
+    Returns:
+        Model with the resolved endpoint on both SDK clients.
+    """
+    from langchain.chat_models import init_chat_model
+
+    kwargs = dict(kwargs)
+    base_url = kwargs.pop("base_url")
+    model = (
+        model_class(model=model_name, **kwargs)
+        if model_class is not None
+        else init_chat_model(model_name, model_provider="perplexity", **kwargs)
+    )
+    for attribute in ("client", "async_client"):
+        if not kwargs.get(attribute):
+            getattr(model, attribute).base_url = base_url
+    return model
 
 
 def _create_model_via_init(
@@ -6373,6 +6899,8 @@ def _create_model_via_init(
 
     try:
         if provider:
+            if provider == "perplexity" and kwargs.get("base_url"):
+                return _create_perplexity_model(model_name, kwargs)
             return init_chat_model(model_name, model_provider=provider, **kwargs)
         return init_chat_model(model_name, **kwargs)
     except ImportError as e:
@@ -6640,6 +7168,9 @@ def create_model(
         >>> model = create_model("gpt-5.5")  # Auto-detects openai
         >>> model = create_model()  # Uses environment defaults
     """  # noqa: DOC502 - `ModelNotAllowedError` propagates from `require_model_allowed`
+    # A model is how this process starts traced runs, so none may exist before
+    # a deferred redacting client is installed.
+    ensure_langsmith_secret_redaction()
     from deepagents_code.model_config import (
         IMPLICIT_AUTH_PROVIDERS,
         ModelConfig,
@@ -6794,8 +7325,11 @@ def create_model(
         reasoning_effort_override = extra_kwargs.get("reasoning_effort")
         reasoning_override = extra_kwargs.get("reasoning")
         kwargs.update(extra_kwargs)
-    if provider and scoped_environment:
-        _apply_scoped_endpoint(provider, kwargs, extra_kwargs)
+    clear_inherited_headers = (
+        provider
+        and scoped_environment
+        and (_apply_scoped_endpoint(provider, kwargs, extra_kwargs))
+    )
     kwargs = _compose_openai_reasoning_effort(
         provider,
         kwargs,
@@ -6804,6 +7338,14 @@ def create_model(
     )
     if bind_preserved_thinking:
         _apply_anthropic_thinking_binding(provider, model_name, kwargs)
+    if (
+        provider == "openrouter"
+        and model_name.startswith("anthropic/")
+        and "cache_control" not in kwargs
+    ):
+        model_kwargs = dict(kwargs.get("model_kwargs") or {})
+        model_kwargs.setdefault("cache_control", {"type": "ephemeral"})
+        kwargs["model_kwargs"] = model_kwargs
 
     # dcode's model-node middleware owns the user-visible retry budget. Resolve
     # that budget separately, then force the provider's own retry loop off so
@@ -6872,12 +7414,42 @@ def create_model(
     elif class_path:
         model = _create_model_from_class(class_path, model_name, provider, kwargs)
     else:
-        model = _create_model_via_init(model_name, provider, kwargs)
+        init_provider = (
+            _bedrock_init_provider(model_name) if provider == "bedrock" else provider
+        )
+        model = _create_model_via_init(model_name, init_provider, kwargs)
+
+    if clear_inherited_headers:
+        _clear_inherited_client_headers(model, kwargs)
 
     resolved_provider = provider or getattr(model, "_model_provider", provider)
     from deepagents_code.cost_tracking import _set_configured_model_metadata
 
     _set_configured_model_metadata(model, model_name, resolved_provider)
+
+    if provider in {"anthropic", "openai", "google_genai", "openrouter"}:
+        from deepagents_code.model_config import (
+            ANTHROPIC_MODEL_PROFILE_FALLBACKS,
+            GOOGLE_GENAI_MODEL_PROFILE_FALLBACKS,
+            OPENAI_MODEL_PROFILE_FALLBACKS,
+            OPENROUTER_MODEL_PROFILE_FALLBACKS,
+        )
+
+        fallbacks = {
+            "anthropic": ANTHROPIC_MODEL_PROFILE_FALLBACKS,
+            "openai": OPENAI_MODEL_PROFILE_FALLBACKS,
+            "google_genai": GOOGLE_GENAI_MODEL_PROFILE_FALLBACKS,
+            "openrouter": OPENROUTER_MODEL_PROFILE_FALLBACKS,
+        }[provider]
+        fallback = fallbacks.get(model_name)
+        if fallback:
+            upstream = getattr(model, "profile", None)
+            _apply_profile_overrides(
+                model,
+                {**fallback, **(upstream if isinstance(upstream, dict) else {})},
+                model_name,
+                label="bundled fallback",
+            )
 
     # Apply profile overrides from config.toml (e.g., max_input_tokens)
     if provider:

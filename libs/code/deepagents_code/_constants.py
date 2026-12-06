@@ -14,7 +14,7 @@ DEFAULT_AGENT_NAME: Final[str] = "agent"
 """Default agent / assistant identifier when no `-a` flag is given."""
 
 DEFAULT_THREAD_LIMIT: Final[int] = 100
-"""Fallback maximum number of recent threads to load and display."""
+"""Fallback for `get_thread_limit()`, the thread switcher batch size."""
 
 FS_TOOL_NAMES: Final[frozenset[str]] = frozenset(
     {"ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute"}
@@ -98,6 +98,13 @@ transcript and a thread's initial prompt. Shared here so the single producer
 
 LOCAL_CONTEXT_MESSAGE_SOURCE: Final[str] = "local_context"
 """Source for model-only local-context refresh messages."""
+
+TASK_INTERRUPTED_MESSAGE_SOURCE: Final[str] = "task_interrupted"
+"""Source for the cancellation notice saved when the user interrupts a turn.
+
+Lets readers outside the CLI tell it apart from user input without matching
+`SYSTEM_MESSAGE_PREFIX` text.
+"""
 
 DEFAULT_PLUGIN_DIRNAME: Final[str] = "plugins"
 """Directory name for plugin storage under the profile root.

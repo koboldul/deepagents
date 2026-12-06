@@ -1,138 +1,152 @@
 ---
 type: architecture pattern
-title: Middleware Stack and Ordering
-description: How create_deep_agent constructs, filters, and executes the ordered middleware stacks for the main agent and subagents. Covers profiles, caller overrides, approvals, tool exclusion, and request-time unsupported-content filtering.
-tags: [middleware, deepagents, agent-construction, harness-profile, subagents, tool-surface]
+title: SDK Middleware Assembly
+description: Describes how create_deep_agent resolves model profiles, assembles protected middleware stacks, and applies profile filtering and selective-delegation policy. It also explains profile bootstrap and the supported extension boundaries.
+tags: [middleware, deepagents, agent-construction, profiles, subagents]
 verified:
   - by: openwiki/0.4.2
-    at: 2026-09-25T08:06:00.203Z
+    at: 2026-12-05T08:03:33.385Z
 sources:
-  - id: openwiki-source-68ae2141dbec1e0915410ac3
-    resource: repo://libs/ARCHITECTURE.md
   - id: openwiki-source-b93533cac55718d75277d1cf
     resource: repo://libs/deepagents/deepagents/_excluded_middleware.py
+  - id: openwiki-source-50173942904153d619b9ae0d
+    resource: repo://libs/deepagents/deepagents/_models.py
   - id: openwiki-source-0fc0e47059e4d07e23e50be2
     resource: repo://libs/deepagents/deepagents/graph.py
-  - id: openwiki-source-fc54598423086acf9d53d9fd
-    resource: repo://libs/deepagents/deepagents/middleware/__init__.py
   - id: openwiki-source-7a16b9a53a07e882b7305459
     resource: repo://libs/deepagents/deepagents/middleware/_prompt_caching.py
+  - id: openwiki-source-421bc4b065189ae1165ca326
+    resource: repo://libs/deepagents/deepagents/middleware/_state.py
   - id: openwiki-source-8b1aaf77fc0430fd00711a73
     resource: repo://libs/deepagents/deepagents/middleware/_tool_exclusion.py
-  - id: openwiki-source-e51c4102234507d1529a2440
-    resource: repo://libs/deepagents/deepagents/middleware/async_subagents.py
-  - id: openwiki-source-114a1c7a58992fa867a94ef0
-    resource: repo://libs/deepagents/deepagents/middleware/subagents.py
-  - id: openwiki-source-f763e99e439a1356866a7aa4
-    resource: repo://libs/deepagents/deepagents/middleware/summarization.py
-  - id: openwiki-source-837c84a3f3120bc778033547
-    resource: repo://libs/deepagents/deepagents/middleware/unsupported_content.py
-  - id: openwiki-source-454da083c2cc29febd156c7e
-    resource: repo://libs/deepagents/tests/unit_tests/middleware/test_subagent_middleware_init.py
-  - id: openwiki-source-10e4084b6aa57e5cc82620b3
-    resource: repo://libs/deepagents/tests/unit_tests/test_end_to_end.py
-generated: { by: "openwiki/0.4.2", at: "2026-09-25T08:06:00.203Z" }
+  - id: openwiki-source-b27554b5c0e5b26fae2efb38
+    resource: repo://libs/deepagents/deepagents/profiles/__init__.py
+  - id: openwiki-source-f94d6bc3bb6ebd1565c1732f
+    resource: repo://libs/deepagents/deepagents/profiles/_builtin_profiles.py
+  - id: openwiki-source-0dca8de9d177b7bd410633ee
+    resource: repo://libs/deepagents/deepagents/profiles/harness/_fireworks_kimi_k3p1_pro.py
+  - id: openwiki-source-cffbc0c537ca88357cc2d801
+    resource: repo://libs/deepagents/deepagents/profiles/harness/_openai_gpt_6_1_sol.py
+  - id: openwiki-source-59612eea63cbfafbd628feda
+    resource: repo://libs/deepagents/deepagents/profiles/harness/harness_profiles.py
+  - id: openwiki-source-6d183faf1a4bc5a5ba451aba
+    resource: repo://libs/deepagents/tests/unit_tests/test_graph.py
+  - id: openwiki-source-38c26264bf4a1dadb3401e80
+    resource: repo://libs/deepagents/tests/unit_tests/test_models.py
+  - id: openwiki-source-a53d305b0e8996a372f04276
+    resource: repo://libs/deepagents/tests/unit_tests/test_selective_delegation_profiles.py
+generated: { by: "openwiki/0.4.2", at: "2026-12-05T08:03:33.385Z" }
 ---
 
-# Middleware Stack and Ordering
+# SDK Middleware Assembly
 
-`create_deep_agent()` is a harness assembler, not a separate agent runtime. It resolves the model and applicable `HarnessProfile`, constructs ordered `AgentMiddleware`, and passes the final main stack to LangChain's `create_agent()`, which owns the model/tool loop. The passed-through graph options include the system prompt, tools, response format, schemas, checkpointing, store, debugging, name, and cache. See [SDK construction and execution](/openwiki/architecture/sdk-construction-execution.md) for the runtime boundary.
+`create_deep_agent()` is the SDK assembly seam. It resolves a string model before choosing its `HarnessProfile`, separates synchronous inline children from remote `AsyncSubAgent` specifications, builds the main and declarative-child middleware stacks, and gives the final main stack to LangChain `create_agent()`. Construction—not request execution—is the concern of this page. For runtime context, skills, filesystem tools, and task behavior, see the linked concept pages below.
 
-Middleware is the request-time extension boundary. A `wrap_model_call()` hook intercepts every LLM request before it is sent, so it can change the effective system prompt, history, tool list, or typed cross-turn state. In contrast, a callable in `tools=` runs only if the model selects it; it cannot prepare a model request. Caller tools are additive to built-ins. Use middleware for per-request behavior, prompt/tool injection, or state; use an ordinary tool for a self-contained operation. See [middleware catalog](/openwiki/concepts/middleware-catalog.md).
+A profile has two distinct phases:
 
-## Main-agent assembly
+- A `ProviderProfile` affects **model construction** when `resolve_model()` turns a string specification into a chat model. It can contribute initialization kwargs, pre-initialization work, and runtime-derived kwargs.
+- A `HarnessProfile` affects **agent assembly after a model exists**: prompt overlay, tool descriptions and visibility, middleware, and the automatic `general-purpose` child. Both registries accept provider and `provider:model` keys and merge later registrations additively.
 
-Membership is conditional on inputs and the resolved profile. `skills`, subagent forms, memory, filesystem permissions, interrupt configuration, profile extras, installed provider integrations, and profile exclusions all affect the result. Optional entries below are absent when their condition is unmet.
+This distinction matters for extensions: client/provider setup belongs in `ProviderProfile`; graph behavior belongs in `HarnessProfile`. A pre-built `BaseChatModel` bypasses model construction, but `create_deep_agent()` still identifies it to select its harness profile.
+
+## Assembly flow and ordering
+
+The final middleware sequence is not a simple append-only list. Profile filtering occurs once before caller middleware is merged and again afterward, preventing a caller entry from restoring a profile-excluded slot.
 
 ```mermaid
 flowchart TD
-    Resolve["Resolve model and harness profile"] --> Core["Build conditional core stack"]
-    Core --> Tail["Add profile extras cache memory approval and content filter"]
-    Tail --> FirstFilter["Apply profile middleware exclusions"]
-    FirstFilter --> Merge["Merge caller middleware at core boundary"]
-    Merge --> SecondFilter["Apply exclusions again"]
-    SecondFilter --> ToolFilter["Append tool exclusion filter if configured"]
-    ToolFilter --> State["Derive private state keys"]
-    State --> Agent["Pass stack to create_agent"]
+    A["Resolve model"] --> B["Resolve HarnessProfile"]
+    B --> C["Validate protected exclusions"]
+    C --> D["Build child stacks and core"]
+    D --> E["Add profile tail"]
+    E --> F["Apply profile exclusions"]
+    F --> G["Merge caller middleware by name"]
+    G --> H["Apply profile exclusions again"]
+    H --> I["Append tool exclusions"]
+    I --> J["Collect private state keys"]
+    J --> K["Verify exclusion coverage"]
+    K --> L["Call create_agent"]
+    C --> X["ValueError"]
+    K --> X
 ```
 
-Diagram: construction order for the main stack and its profile/caller customization points.
+Diagram: `create_deep_agent()` builds and filters the stack before compiling the LangChain agent.
 
-### Stack order
+### Main stack
 
-The **core band** is assembled in this order:
+The main core is ordered as follows:
 
-1. `SkillsMiddleware`, when `skills` is supplied.
-2. `FilesystemMiddleware`.
-3. `SubAgentMiddleware`, when synchronous inline subagents exist—normally because the general-purpose subagent is added.
-4. Deep Agents summarization middleware.
-5. `PatchToolCallsMiddleware`.
-6. `AsyncSubAgentMiddleware`, when remote async specs exist.
+1. `FilesystemMiddleware`;
+2. `SubAgentMiddleware` when synchronous inline subagents are available;
+3. `_ParentNotifierMiddleware`;
+4. model-aware summarization middleware;
+5. `PatchToolCallsMiddleware`; and
+6. `AsyncSubAgentMiddleware` when remote specifications are present.
 
-The **tail band** appends materialized `HarnessProfile.extra_middleware`, provider prompt-caching middleware, `MemoryMiddleware` when configured, `HumanInTheLoopMiddleware` when the resolved interrupt mapping is non-empty, and `UnsupportedContentMiddleware`. Cache middleware is before memory deliberately: profile extras run before caching, and memory's system-prompt mutations occur after the Anthropic cache prefix. Anthropic caching is always installed with unsupported models ignored. Bedrock and Fireworks variants are added only when their integration packages can be imported, and also ignore unsupported models.
+The profile tail then materializes profile-provided middleware and, when configured, `SkillsMiddleware`, provider prompt-caching middleware, `MemoryMiddleware`, and `HumanInTheLoopMiddleware`. `UnsupportedContentMiddleware` and `ModelRefusalMiddleware` complete the tail. A profile-specific `_ToolExclusionMiddleware` is appended only after filtering and caller merging.
 
-The first profile-exclusion pass runs after that tail is assembled. Caller `middleware=` is then merged, exclusions run again, and `_ToolExclusionMiddleware` is appended only when the profile has `excluded_tools`. Being last matters for tool visibility: it sees the near-final request after tool-producing middleware and caller model wrappers, so excluded names cannot be restored by a caller wrapper. The content filter is last in the normal tail; although the optional tool filter is appended after it, the filter remains inside caller model wrappers and therefore observes a `ModelRequest.model` selected by caller middleware before deciding which content that model accepts.
+This order is intentional. In particular, `ModelRefusalMiddleware` is after caller middleware, allowing a caller's fallback middleware to handle a refusal first. Tool exclusion is last so it filters tools introduced earlier in request processing. `create_deep_agent()` forwards its graph options—including schemas, response format, checkpointer, store, cache, debug, and name—to `create_agent()`, then configures a high recursion limit and Deep Agents tracing metadata.
 
-The assembler also combines an explicit `state_schema` with middleware-contributed schemas, derives private state-field names, and assigns them to `SubAgentMiddleware`. This determines what ordinary synchronous delegation may carry across its state boundary.
+### Caller middleware: replacement vs. insertion
 
-### Unsupported-content filtering
+`middleware=` is merged by middleware `.name`:
 
-`UnsupportedContentMiddleware` is public middleware and is automatically installed for the main graph. It filters each model request rather than mutating graph history: in `HumanMessage` and `ToolMessage` content, an unsupported image, audio, video, or qualifying inline file becomes a text notice. The original message remains in the thread, so a later request that switches to a model accepting the content can send the original block again instead of a permanently degraded substitute.
+- A caller entry whose name survives in the assembled stack replaces that entry **in place**. If several caller entries target the same name, the final one wins.
+- A novel entry is inserted immediately after the surviving core, ahead of profile extras and the remaining tail; novel entries preserve caller order.
+- A replacement `FilesystemMiddleware` inherits the configured agent permissions when it has none. Supplying a different non-empty permission set is rejected, so an apparently cosmetic replacement cannot silently change the configured filesystem policy.
 
-Support normally comes from the effective model's `profile`; a missing profile field is treated as supported, and only an explicit `False` rejects the block. Tool-message image and PDF support have separate profile gates. URL/file-ID references and non-PDF files outside the represented inline case are left to the provider. Non-PDF base64 documents are a Deep Agents-specific exception: they are passed only to an OpenAI Responses model that accepts the MIME type, otherwise they become the notice. This protects a text-only model from a persistent incompatible attachment, including a multimodal `read_file` result on a later turn.
+Middleware implementing `BackendConsumer` is bound to the selected backend before graph construction. The same binding occurs for declarative-child middleware assembled locally.
 
-Do not rely on this filter as persisted conversion or authorization: it changes only the outgoing request and omits hook inputs from traces by default. When composing LangChain `create_agent()` directly with `FilesystemMiddleware`, add `UnsupportedContentMiddleware` last yourself.
+## Profile-controlled filtering and protected scaffolding
 
-### Context-management role
+`HarnessProfile.excluded_middleware` is a subtractive policy over the effective stack. It accepts exact middleware classes at runtime or exact `.name` strings; configuration-file form (`HarnessProfileConfig`) is string-only. Class matching is exact rather than subclass-based. A lazy stand-in may expose `excluded_as` so an exclusion of its public implementation class still applies.
 
-The default summarization component is not merely a prompt addition. It can truncate old large tool arguments, compact history when configured thresholds are crossed, and retry through compaction after `ContextOverflowError`. Evicted history is offloaded to the configured backend and a private summarization event records the replacement summary and recovery path; an offload failure warns that older messages are unrecoverable. See [context management](/openwiki/concepts/context-management.md).
+Two members are protected: `FilesystemMiddleware`, which backs built-in file tools and their permission checks, and `SubAgentMiddleware`, which backs synchronous `task` dispatch. A profile cannot exclude either by name or class. To remove the default synchronous `task` tool, disable the automatic general-purpose child and provide no other synchronous child instead of removing its middleware.
 
-## Caller middleware and profile exclusions
+The assembler records exclusions across the main stack and the automatic general-purpose stack, then requires every configured exclusion to have matched at least once. An unmatched entry, an attempt to exclude protected scaffolding, or a name exclusion that matches multiple concrete classes in one stack raises `ValueError`. Declarative children validate and verify their own model profile independently; this prevents a child-specific profile from being accidentally treated as main-stack policy.
 
-Caller middleware is merged by `.name`, rather than blindly appended:
+After the final main stack is selected, the assembler finds fields annotated with `PrivateStateAttr` in the supplied state schema and middleware state schemas. It adds those names to every surviving `SubAgentMiddleware`, including a caller replacement, so normal synchronous delegation does not pass private parent state into a child. If annotation resolution fails, the helper warns and cannot identify private fields from that schema.
 
-- A caller entry whose name remains in the base stack replaces that slot in place, retaining its position.
-- A new name is inserted after the last surviving core member, ahead of profile extras, prompt caching, memory, approval, and content-filter middleware.
-- The first exclusion pass occurs before merging; the second removes an attempt to reintroduce an excluded name or exact class.
+## Child-stack boundary
 
-This gives callers a controlled way to replace a built-in behavior. For example, a caller can supply a `FilesystemMiddleware` with the same name and a narrower `tools=[...]` set to remove a filesystem tool entirely; `tools=` alone cannot do that. Custom middleware that uses a new name is intentionally not copied into the general-purpose subagent merely because it was installed on the main agent.
+The automatic `general-purpose` child is added unless the resolved profile disables it or the caller already supplies an inline child with that name. If it is disabled and there are no other synchronous children, no `SubAgentMiddleware` or `task` tool is assembled; remote async subagent operations are independent.
 
-A `HarnessProfile` can subtract entries with `excluded_middleware`, subject to safety and coverage checks:
+Its baseline stack is filesystem, summarization, patching, profile extras, optional skills, provider caching, and refusal handling, followed by the same filtering and final tool exclusion. It inherits only caller middleware that replaces one of its original slots. Novel main-agent middleware is deliberately not propagated to it.
 
-- `FilesystemMiddleware` and `SubAgentMiddleware` are protected scaffolding. Excluding either by class or name raises `ValueError`, rather than silently breaking built-in filesystem/permission behavior or the synchronous `task` handler.
-- Class entries use exact `type`, not `isinstance`; excluding a base class does not remove a caller subclass. String entries match `AgentMiddleware.name` exactly, permitting a public alias such as `SummarizationMiddleware` to target an implementation class with a different `__name__`.
-- A string exclusion that matches multiple distinct classes in one stack is ambiguous and raises `ValueError`. Every permitted entry must match somewhere; unmatched entries raise after assembly, catching typos and stale profiles.
+Each declarative `SubAgent` resolves its own model and profile and receives a locally assembled stack. In contrast, `CompiledSubAgent` is already a runnable with its own schema and middleware, while `AsyncSubAgent` is remote and is handled by `AsyncSubAgentMiddleware`; neither is a target for local profile middleware injection. A forked declarative child combines parent caller middleware with its spec middleware, with the spec winning for duplicate names, so it can rebuild inherited prompt behavior without duplicate slots.
 
-For a main profile, match sets accumulate across the main-agent and auto-added general-purpose stacks, then coverage is checked once both have been filtered. Thus an exclusion may legitimately apply to only one of those stacks. A declarative subagent that resolves another profile performs its own validation, filtering, and coverage check.
+## Prompt caching and tool surface
 
-### Tool visibility is not authorization
+Every locally assembled stack receives a lazy Anthropic prompt-cache adapter. It preserves the public Anthropic middleware name, does nothing for non-Anthropic requests, and imports/delegates to the real integration only for an Anthropic request. Optional Bedrock and Fireworks adapters are appended when their integration package is available. The optional-provider class lookup—including an unavailable result—is cached, but each assembly receives a new middleware instance; unrelated import errors are not hidden.
 
-`excluded_tools` adds final `_ToolExclusionMiddleware`, which removes named tools from model requests and returns an error instead of executing an excluded name at the tool-call boundary. This maintains consistency between advertised and executable tools, but is explicitly not a security surface.
+A profile's `excluded_tools` becomes `_ToolExclusionMiddleware` after custom middleware. It removes matching names from the model request and rejects execution of those names, keeping the advertised and executable tool surface aligned. It is model-facing calibration rather than an authorization boundary; filesystem permissions remain enforced by `FilesystemMiddleware` for its built-in tool calls.
 
-Filesystem permissions are enforced by `FilesystemMiddleware` at calls to its built-in tools, not by the backend. Direct backend use therefore bypasses these middleware-level permission rules. Permission rules and approval behavior are covered in [permissions and human-in-the-loop](/openwiki/concepts/permissions-hitl.md).
+## Built-in profile bootstrap and third-party plugins
 
-## Separate subagent paths
+Profile registries are lazily bootstrapped on first registry access, rather than when `deepagents.profiles` is imported. The bootstrap directly invokes built-in provider and harness registration functions first, then discovers entry-point registration callables in these groups:
 
-Subagent form is determined during assembly: a spec with `graph_id` becomes an `AsyncSubAgent` handled by `AsyncSubAgentMiddleware`; one with `runnable` is a `CompiledSubAgent`; otherwise it is a declarative `SubAgent`. These forms have different construction and inheritance boundaries.
+- `deepagents.provider_profiles`
+- `deepagents.harness_profiles`
 
-### Declarative subagents
+Built-ins are treated differently from plugins. A built-in registration failure propagates and restores both registries to their pre-bootstrap state, because a broken SDK default must be visible. Entry-point enumeration failure is warned about and yields no plugins. A particular third-party entry point that cannot load, is not callable, or raises during registration is logged, warned about, and skipped while other plugins continue. The bootstrap is coordinated across threads: other first readers wait for completion, while same-thread registration re-entry is allowed; successful bootstrap runs once.
 
-Every declarative spec resolves its own model and harness profile and builds an independent pre-compilation stack: `FilesystemMiddleware`, summarization, and `PatchToolCallsMiddleware`; isolated-spec skills or forked-parent skills; profile extras; prompt caching; two exclusion passes around spec middleware; coverage validation; then the final tool filter. A fork also mirrors top-level memory when configured. `create_sub_agent()` then adds the resolved `HumanInTheLoopMiddleware` and, unless one with the same name is already present, appends `UnsupportedContentMiddleware`; it is therefore installed after the declarative stack's optional tool filter.
+Plugins layer on top of built-ins using the registries' additive merge behavior. Plugin order is the metadata order and is not a contract, so plugins should not depend on ordering when they register the same key.
 
-A spec inherits top-level tools, permissions, and `interrupt_on` only when it omits each field. Its own permissions replace, rather than extend, parent rules. After those values are resolved, a non-empty interrupt mapping adds `HumanInTheLoopMiddleware` while compiling the declarative graph. The parent `state_schema` is supplied to this compilation; supplied compiled runnables and remote graphs own their own schemas and approval configuration.
+## Selective delegation profiles
 
-The default mode is `isolated`: the child receives a `HumanMessage` containing the delegated task rather than the parent's conversation. `handoff` is accepted as a legacy alias for isolated behavior. Experimental `fork` instead receives the parent's effective compacted history plus a task preamble, and rebuilds the parent prompt with an optional child addendum. A declarative fork cannot specify independent skills; it retains eligible private state channels, while a forked compiled runnable has private keys stripped because its schema is opaque. A forked child is refused if it calls `task`, preventing recursive delegation. See [subagents and skills](/openwiki/concepts/subagents-skills.md).
+The built-in `openai:gpt-6.1-sol` and `fireworks:accounts/fireworks/models/kimi-k3p1-pro` harness profiles share selective-delegation policy. They replace the `task` description and the automatic general-purpose child description, retaining the `{available_agents}` placeholder. The guidance reserves delegation for substantial, independent work, tells the parent to use direct tools for small or tightly coupled work, and specifically rejects delegating reviews, audits, re-derivations, or verification of the parent's own work.
 
-### General-purpose, compiled, and async agents
+The policy changes model-facing descriptions, not task dispatch semantics or the availability of the general-purpose child. Other model specifications retain their default descriptions unless another matching profile changes them.
 
-Unless the active profile disables it or an inline synchronous spec already uses its name, the harness adds `general-purpose`. Its pre-compilation stack contains filesystem, summarization, patching, optional skills, profile extras, caching, exclusion passes, and a final tool filter; declarative compilation supplies the approval and unsupported-content tail. It inherits only caller middleware that overrides one of its original default slots—not arbitrary main-agent-only middleware.
+## Focused regression checks
 
-A `CompiledSubAgent` runnable is used as supplied. It does not inherit the parent state schema or top-level approval rules, and must return a state with `messages`. The parent returns a `ToolMessage` containing a JSON-serialized structured response when present, otherwise the last non-empty AI text, and merges eligible non-private state updates.
+When changing this boundary, test the behavior rather than only the list of middleware classes:
 
-An `AsyncSubAgent` runs through Agent Protocol as a background task. `AsyncSubAgentMiddleware` returns and tracks task IDs in middleware state instead of blocking the parent `task` call; graph schema, approval behavior, and content filtering belong to the remote graph.
+- core/tail ordering, same-name replacement, novel insertion, and filesystem-permission inheritance;
+- both profile-filter passes, protected and unmatched exclusions, exact-class and ambiguous-name behavior, and private-state propagation after replacement;
+- automatic-child disabling and its narrow override-only inheritance;
+- lazy cache adapters with installed, absent, and unrelated-failure imports;
+- built-in bootstrap failure versus isolated third-party plugin failure, idempotence, and concurrent first access; and
+- the two selective-delegation profiles' overridden task and general-purpose descriptions, including `{available_agents}`.
 
-## Safe changes and focused tests
-
-Ordering changes alter what the model sees and what tools can execute. Test assembled stacks, not only middleware constructors. Focus tests on replacement versus insertion, both exclusion passes, final request/tool-call filtering, protected-scaffolding and ambiguous-name failures, and coverage across main and general-purpose stacks. Also test the separate declarative, compiled, async, isolated, and fork paths—especially private-state treatment, fork prompt/history construction, recursive-delegation refusal, and the structured-response fallback.
-
-For content filtering, test both synchronous and asynchronous model calls; an explicit profile rejection versus an absent profile field; `HumanMessage` and `ToolMessage` blocks; and a custom middleware that replaces `request.model`. The focused integration tests verify that a runtime model switch preserves a supported image but turns an image or a `read_file` image result into a placeholder for a text-only model, and that `create_sub_agent()` also installs the filter.
+See also [SDK construction and execution](/openwiki/architecture/sdk-construction-execution.md), [model profiles](/openwiki/concepts/profiles-models.md), [context management](/openwiki/concepts/context-management.md), [subagents and skills](/openwiki/concepts/subagents-skills.md), [tools and filesystem](/openwiki/concepts/tools-filesystem.md), and the [testing guide](/openwiki/testing/testing-guide.md).

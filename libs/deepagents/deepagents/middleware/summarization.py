@@ -87,7 +87,16 @@ from langchain.tools import (
     ToolRuntime,  # noqa: TC002  # runtime import: StructuredTool resolves the compact-tool annotations at schema-inference time
 )
 from langchain_core.exceptions import ContextOverflowError
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolCall, ToolMessage, get_buffer_string
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolCall,
+    ToolMessage,
+    add_notification_metadata,
+    get_buffer_string,
+)
 from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.types import Command
 from pydantic import BaseModel
@@ -119,6 +128,7 @@ DEEPAGENTS_DEFAULT_SUMMARY_PROMPT = DEFAULT_SUMMARY_PROMPT.replace(
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from langchain.agents.middleware.summarization import Summarizer
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
     from langchain.chat_models import BaseChatModel
     from langchain_core.tools import BaseTool
@@ -126,6 +136,9 @@ if TYPE_CHECKING:
     from deepagents.backends.protocol import BackendProtocol, FileUploadResponse
 
 logger = logging.getLogger(__name__)
+
+_OUTPUT_RESERVE_CAP_DIVISOR = 4
+"""Cap on the output reservation, as a fraction of the input limit, when output fills the whole budget."""
 
 
 class CompactConversationSchema(BaseModel):
@@ -138,6 +151,12 @@ SUMMARIZATION_EVENT_KEY = "_summarization_event"
 SUMMARIZATION_SESSION_ID_KEY = "_summarization_session_id"
 """State key holding the id that names the offload history file."""
 
+_BEDROCK_PROVIDERS = frozenset({"bedrock", "bedrock_converse"})
+"""`model_provider` values for Amazon Bedrock, which serves Claude among other models."""
+
+_NATIVE_REASONING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking", "reasoning_content"})
+"""Reasoning block types in the Anthropic and Bedrock Converse native formats."""
+
 
 class SummarizationEvent(TypedDict):
     """Represents a summarization event."""
@@ -145,11 +164,27 @@ class SummarizationEvent(TypedDict):
     cutoff_index: int
     """The index in the messages list where summarization occurred."""
 
+    cutoff_message_id: NotRequired[str | None]
+    """Id of the message at `cutoff_index`; stays correct when earlier messages are removed.
+
+    `None` if that message has no id. Absent on events created before this field existed.
+    """
+
     summary_message: HumanMessage
     """The `HumanMessage` containing the summary."""
 
     file_path: str | None
     """Path where the conversation history was offloaded, or `None` if offload failed."""
+
+    created_at_index: NotRequired[int]
+    """Number of state messages when the summary was created.
+
+    Messages from `cutoff_index` up to this index were kept verbatim from before
+    the summary. Claude binds each reasoning block to the conversation before it
+    and can reject a request once that conversation changes, so their reasoning
+    blocks are left out of the messages the model sees. Absent on events created
+    before this field existed.
+    """
 
 
 class TriggerClause(TypedDict, total=False):
@@ -520,6 +555,72 @@ def _is_context_overflow(exc: Exception) -> bool:
     )
 
 
+def _bound_reasoning_types(message: AIMessage) -> frozenset[str]:
+    """Return the block types in `message` that carry reasoning bound to earlier history.
+
+    Only Claude binds reasoning this way. Bedrock messages count when their model
+    is Claude, read from `model_name`, so other Bedrock models such as OpenAI's keep
+    their reasoning. Messages tagged with any other provider keep theirs too
+    (Gemini, for example, also uses `thinking` blocks). Untagged messages, such as
+    those from integrations that do not set `model_provider`, are checked for the
+    native block types only.
+    """
+    provider = message.response_metadata.get("model_provider")
+    if provider is None:
+        return _NATIVE_REASONING_BLOCK_TYPES
+    model = str(message.response_metadata.get("model_name", "")).lower()
+    if provider == "anthropic" or (provider in _BEDROCK_PROVIDERS and ("claude" in model or "anthropic" in model)):
+        return _NATIVE_REASONING_BLOCK_TYPES | {"reasoning"}
+    return frozenset()
+
+
+def _resolve_cutoff_index(
+    messages: list[AnyMessage],
+    event: SummarizationEvent,
+) -> int:
+    """Return the event's cutoff index, by `cutoff_message_id` when it is still present.
+
+    Args:
+        messages: Full message list from state.
+        event: A `_summarization_event` dict.
+
+    Returns:
+        The cutoff index in `messages`.
+    """
+    cutoff_id = event.get("cutoff_message_id")
+    if cutoff_id:
+        for index, message in enumerate(messages):
+            if message.id == cutoff_id:
+                return index
+    return event["cutoff_index"]
+
+
+def _cutoff_message_id(messages: list[AnyMessage], cutoff_index: int) -> str | None:
+    """Return the id of the message at `cutoff_index`, or `None` if out of range."""
+    if 0 <= cutoff_index < len(messages):
+        return messages[cutoff_index].id
+    return None
+
+
+def _drop_bound_reasoning(message: AnyMessage) -> AnyMessage:
+    """Return `message` without reasoning blocks bound to the conversation before it.
+
+    Args:
+        message: A message kept from before a summary.
+
+    Returns:
+        A copy of an AI message with those blocks removed, or `message` unchanged
+            when it has none.
+    """
+    if not isinstance(message, AIMessage) or not isinstance(message.content, list):
+        return message
+    bound = _bound_reasoning_types(message)
+    content = [block for block in message.content if not (isinstance(block, dict) and block.get("type") in bound)]
+    if len(content) == len(message.content):
+        return message
+    return message.model_copy(update={"content": content})
+
+
 class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
     """Summarization middleware with backend for conversation history offloading."""
 
@@ -555,6 +656,7 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
         summary_prompt: str = DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
         trim_tokens_to_summarize: int | None = _DEFAULT_TRIM_TOKEN_LIMIT,
         truncate_args_settings: TruncateArgsSettings | None = None,
+        summarizer: Summarizer | None = None,
         **deprecated_kwargs: Any,
     ) -> None:
         """Initialize summarization middleware with backend support.
@@ -603,6 +705,42 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
                     # Truncate when 50% of context window reached, ignoring messages in last 10% of window
                     {"trigger": ("fraction", 0.5), "keep": ("fraction", 0.1), "max_length": 2000, "truncation_text": "...(truncated)"}
 
+            summarizer: Optional replacement for the summarization model call.
+
+                Used for both automatic summarization and the
+                `compact_conversation` tool. `model` is still used for its profile
+                and token counting, but is not called to write summaries.
+
+                Pass a model name or a `BaseChatModel` instance to summarize with
+                a different chat model; it is prompted with `summary_prompt`. Pass
+                a `Runnable` or function to generate the summary text another way;
+                it receives the messages to summarize and `summary_prompt` is not
+                used. See LangChain's `SummarizationMiddleware` for details.
+
+                !!! example
+
+                    ```python
+                    from deepagents import create_deep_agent
+                    from deepagents.backends import StateBackend
+                    from deepagents.middleware.summarization import SummarizationMiddleware
+
+                    backend = StateBackend()
+
+                    # Manage gpt-6-sol's context window, summarize with gpt-6-luna
+                    summarization = SummarizationMiddleware(
+                        model="openai:gpt-6-sol",
+                        backend=backend,
+                        trigger=("fraction", 0.85),
+                        keep=("fraction", 0.10),
+                        summarizer="openai:gpt-6-luna",
+                    )
+                    agent = create_deep_agent(
+                        model="openai:gpt-6-sol",
+                        backend=backend,
+                        middleware=[summarization],  # replaces the default
+                    )
+                    ```
+
         Raises:
             TypeError: If the removed `history_path_prefix` argument is provided.
 
@@ -631,6 +769,7 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
             token_counter=token_counter,
             summary_prompt=summary_prompt,
             trim_tokens_to_summarize=trim_tokens_to_summarize,
+            summarizer=summarizer,
             **deprecated_kwargs,
         )
 
@@ -795,12 +934,7 @@ A condensed summary follows:
         else:
             content = f"Here is a summary of the conversation to date:\n\n{summary}"
 
-        return [
-            HumanMessage(
-                content=content,
-                additional_kwargs={"lc_source": "summarization"},
-            )
-        ]
+        return [add_notification_metadata(HumanMessage(content=content), source="summarization")]
 
     def _get_effective_messages(self, request: ModelRequest) -> list[AnyMessage]:
         """Generate effective messages for model call based on summarization event.
@@ -827,6 +961,8 @@ A condensed summary follows:
 
         When a prior summarization event exists, the effective conversation is
         the summary message followed by all messages from `cutoff_index` onward.
+        Messages kept from before the summary lose their bound reasoning blocks
+        (see `SummarizationEvent.created_at_index`).
 
         Args:
             messages: Full message list from state.
@@ -840,10 +976,11 @@ A condensed summary follows:
 
         try:
             summary_msg = event["summary_message"]
-            cutoff_idx = event["cutoff_index"]
+            stored_cutoff = event["cutoff_index"]
         except (KeyError, TypeError) as exc:
             logger.warning("Malformed _summarization_event (missing keys): %s", exc)
             return list(messages)
+        cutoff_idx = _resolve_cutoff_index(messages, event)
 
         if cutoff_idx > len(messages):
             logger.warning(
@@ -853,14 +990,21 @@ A condensed summary follows:
             )
             return [summary_msg]
 
+        kept_from = event.get("created_at_index")
+        if not isinstance(kept_from, int):
+            kept_from = cutoff_idx
+        elif isinstance(stored_cutoff, int):
+            kept_from += cutoff_idx - stored_cutoff
         result: list[AnyMessage] = [summary_msg]
-        result.extend(messages[cutoff_idx:])
+        for index, message in enumerate(messages[cutoff_idx:], start=cutoff_idx):
+            result.append(_drop_bound_reasoning(message) if index < kept_from else message)
         return result
 
     @staticmethod
     def _compute_state_cutoff(
         event: SummarizationEvent | None,
         effective_cutoff: int,
+        messages: list[AnyMessage] | None = None,
     ) -> int:
         """Translate an effective-list cutoff index to an absolute state index.
 
@@ -873,6 +1017,7 @@ A condensed summary follows:
         Args:
             event: The prior `_summarization_event`, or `None`.
             effective_cutoff: Cutoff index within the effective message list.
+            messages: Full message list from state, or `None` to use the stored index.
 
         Returns:
             The absolute cutoff index for the state.
@@ -883,6 +1028,8 @@ A condensed summary follows:
         if not isinstance(prior_cutoff, int):
             logger.warning("Malformed _summarization_event: missing cutoff_index")
             return effective_cutoff
+        if messages is not None:
+            prior_cutoff = _resolve_cutoff_index(messages, event)
         return prior_cutoff + effective_cutoff - 1
 
     def _should_truncate_args(self, messages: list[AnyMessage], total_tokens: int) -> bool:
@@ -1393,7 +1540,13 @@ A condensed summary follows:
         raise ContextOverflowError(msg) from error
 
     def _input_budget(self, request: ModelRequest) -> int | None:
-        """Reserve configured output and 5% headroom from the advertised input limit."""
+        """Reserve configured output and 5% headroom from the advertised input limit.
+
+        When the configured output is at least the whole budget, such as a
+        provider default that sets `max_tokens` to a model's full window, the
+        reservation is capped at a quarter of the limit instead of leaving no
+        room for input at all.
+        """
         profile = request.model.profile
         limit = profile.get("max_input_tokens") if isinstance(profile, dict) else None
         if not isinstance(limit, int) or isinstance(limit, bool):
@@ -1403,7 +1556,9 @@ A condensed summary follows:
             value = request.model_settings.get(key, getattr(request.model, key, None))
             if isinstance(value, int) and not isinstance(value, bool):
                 output = max(output, value)
-        return max(0, int(limit * 0.95) - output)
+        headroom = int(limit * 0.95)
+        reserved = output if output < headroom else min(output, limit // _OUTPUT_RESERVE_CAP_DIVISOR)
+        return max(0, headroom - reserved)
 
     def _over_budget(self, request: ModelRequest, total_tokens: int | None = None) -> bool:
         budget = self._input_budget(request)
@@ -1590,17 +1745,20 @@ A condensed summary follows:
         new_messages = self._build_new_messages_with_path(summary, file_path)
 
         previous_event = request.state.get(SUMMARIZATION_EVENT_KEY)
-        state_cutoff_index = self._compute_state_cutoff(previous_event, cutoff_index)
+        state_messages = request.state.get("messages", [])
+        state_cutoff_index = self._compute_state_cutoff(previous_event, cutoff_index, state_messages)
 
         # Create new summarization event
         new_event: SummarizationEvent = {
             "cutoff_index": state_cutoff_index,
+            "cutoff_message_id": _cutoff_message_id(state_messages, state_cutoff_index),
             "summary_message": new_messages[0],  # The HumanMessage with summary  # ty: ignore[invalid-argument-type]
             "file_path": file_path,
+            "created_at_index": len(request.messages),
         }
 
         # Modify request to use summarized messages
-        modified_messages = [*new_messages, *preserved_messages]
+        modified_messages = [*new_messages, *map(_drop_bound_reasoning, preserved_messages)]
         modified_request = request.override(messages=modified_messages)
         response, new_state_tail = self._call_with_budget(
             modified_request,
@@ -1729,17 +1887,20 @@ A condensed summary follows:
         new_messages = self._build_new_messages_with_path(summary, file_path)
 
         previous_event = request.state.get(SUMMARIZATION_EVENT_KEY)
-        state_cutoff_index = self._compute_state_cutoff(previous_event, cutoff_index)
+        state_messages = request.state.get("messages", [])
+        state_cutoff_index = self._compute_state_cutoff(previous_event, cutoff_index, state_messages)
 
         # Create new summarization event
         new_event: SummarizationEvent = {
             "cutoff_index": state_cutoff_index,
+            "cutoff_message_id": _cutoff_message_id(state_messages, state_cutoff_index),
             "summary_message": new_messages[0],  # The HumanMessage with summary  # ty: ignore[invalid-argument-type]
             "file_path": file_path,
+            "created_at_index": len(request.messages),
         }
 
         # Modify request to use summarized messages
-        modified_messages = [*new_messages, *preserved_messages]
+        modified_messages = [*new_messages, *map(_drop_bound_reasoning, preserved_messages)]
         modified_request = request.override(messages=modified_messages)
         response, new_state_tail = await self._acall_with_budget(
             modified_request,
@@ -1776,6 +1937,7 @@ def create_summarization_middleware(
     summary_prompt: str = DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
     trim_tokens_to_summarize: int | None = None,
     token_counter: TokenCounter = count_tokens_approximately,
+    summarizer: Summarizer | None = None,
 ) -> _DeepAgentsSummarizationMiddleware:
     """Create a Deep Agents `SummarizationMiddleware` with model-aware defaults.
 
@@ -1831,6 +1993,8 @@ def create_summarization_middleware(
             This factory defaults to `None`, unlike constructing
             `SummarizationMiddleware` directly, which defaults to 4000.
         token_counter: Function to count tokens in messages.
+        summarizer: Optional replacement for the summarization model call. See
+            `SummarizationMiddleware`.
 
     Returns:
         Configured `SummarizationMiddleware` instance.
@@ -1854,6 +2018,7 @@ def create_summarization_middleware(
         summary_prompt=summary_prompt,
         trim_tokens_to_summarize=trim_tokens_to_summarize,
         truncate_args_settings=defaults["truncate_args_settings"],
+        summarizer=summarizer,
     )
 
 
@@ -2078,12 +2243,15 @@ class SummarizationToolMiddleware(AgentMiddleware):
         """
         s = self._summarization
         summary_msg = s._build_new_messages_with_path(summary, file_path)[0]
-        state_cutoff = s._compute_state_cutoff(event, cutoff)
+        state_messages = runtime.state.get("messages", [])
+        state_cutoff = s._compute_state_cutoff(event, cutoff, state_messages)
 
         new_event: SummarizationEvent = {
             "cutoff_index": state_cutoff,
+            "cutoff_message_id": _cutoff_message_id(state_messages, state_cutoff),
             "summary_message": summary_msg,  # ty: ignore[invalid-argument-type]
             "file_path": file_path,
+            "created_at_index": len(state_messages),
         }
 
         return Command(
@@ -2142,6 +2310,7 @@ class SummarizationToolMiddleware(AgentMiddleware):
                             "— no messages were summarized or removed."
                         ),
                         tool_call_id=tool_call_id,
+                        status="error",
                     )
                 ],
             }

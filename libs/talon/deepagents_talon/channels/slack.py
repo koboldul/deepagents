@@ -9,7 +9,6 @@ import asyncio
 import contextlib
 import logging
 import mimetypes
-import os
 import re
 import urllib.error
 import urllib.parse
@@ -17,7 +16,8 @@ import urllib.request
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from html import escape
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, NoReturn, Protocol
 
@@ -28,6 +28,7 @@ from slack_sdk.socket_mode.response import SocketModeResponse
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.webhook.async_client import AsyncWebhookClient
 
+from deepagents_talon._files import open_private_writer
 from deepagents_talon.channels.base import (
     ChannelExposure,
     ChannelExposureEnv,
@@ -40,7 +41,6 @@ from deepagents_talon.channels.base import (
     max_media_bytes_from_env,
     message_with_media_paths,
     optional_str,
-    outbound_media_root_from_env,
     parse_content_length,
     parse_float,
     safe_filename_part,
@@ -138,6 +138,8 @@ class SlackChannelConfig:
         request_timeout_seconds: Timeout for connecting and for file downloads.
         pairing: Optional sender pairing policy that admits approved DM senders
             and issues codes to unknown ones.
+        include_other_thread_participants: Include history from non-allowlisted
+            senders, accepting their potential influence on privileged tools.
     """
 
     bot_token: str = field(repr=False)
@@ -150,6 +152,7 @@ class SlackChannelConfig:
     max_media_bytes: int = DEFAULT_MAX_MEDIA_BYTES
     request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
     pairing: SenderPairing | None = None
+    include_other_thread_participants: bool = field(default=False, kw_only=True)
 
     @classmethod
     def from_talon_config(cls, config: TalonConfig) -> SlackChannelConfig:
@@ -165,6 +168,12 @@ class SlackChannelConfig:
             ValueError: If a token is missing or exposure configuration is invalid.
         """
         env = config.env
+        include_participants = env.get(
+            "DEEPAGENTS_TALON_SLACK_INCLUDE_OTHER_THREAD_PARTICIPANTS", "0"
+        )
+        if include_participants not in {"0", "1"}:
+            msg = "DEEPAGENTS_TALON_SLACK_INCLUDE_OTHER_THREAD_PARTICIPANTS must be 0 or 1"
+            raise ValueError(msg)
         bot_token = env.get("DEEPAGENTS_TALON_SLACK_BOT_TOKEN")
         if not bot_token:
             msg = "Slack bot token is required (DEEPAGENTS_TALON_SLACK_BOT_TOKEN)"
@@ -191,8 +200,9 @@ class SlackChannelConfig:
                     str(config.inbound_media_dir / "slack"),
                 ),
             ),
-            outbound_media_dir=outbound_media_root_from_env(env),
+            outbound_media_dir=config.outbound_media_dir,
             exposure=exposure,
+            include_other_thread_participants=include_participants == "1",
             allowed_user_ids=frozenset(
                 split_csv(env.get("DEEPAGENTS_TALON_SLACK_ALLOWLIST_USERS", "")),
             ),
@@ -535,8 +545,14 @@ class _SlackSdkGateway:
                 if _contains_oauth_callback(raw_text):
                     continue
                 text = _decode_mrkdwn(raw_text)
-                if sender and text and not item.get("bot_id"):
-                    messages.append((sender, text[:1000]))
+                if sender and text and sender != self._bot_id:
+                    text = escape(text[:1000], quote=False)
+                    if item.get("bot_id") or item.get("subtype") == "bot_message":
+                        text = (
+                            f'<input-message sender="slack:{escape(sender)}" surface="slack" '
+                            f'kind="message" sender_type="bot">\n{text}\n</input-message>'
+                        )
+                    messages.append((sender, text))
             messages = messages[-_THREAD_CONTEXT_MESSAGES:]
             cursor = optional_str(response.get("response_metadata", {}).get("next_cursor"))
             more = bool(response.get("has_more") or cursor)
@@ -736,6 +752,28 @@ class SlackChannel:
             self._remember_sent(channel_id, message_id, conversation_id)
         log_debug_event(logger, "slack.outbound.text.completed", chunk_count=len(chunks))
         return SendResult(success=True, message_id=message_id)
+
+    async def create_breakout(self, conversation_id: str, title: str, instructions: str) -> str:
+        """Create a task thread in the source channel without changing its visibility.
+
+        Args:
+            conversation_id: Source Slack conversation.
+            title: New thread title.
+            instructions: Self-contained task to display in the new thread.
+
+        Returns:
+            The new thread's conversation identifier.
+        """
+        channel_id, _ = _parse_conversation_id(conversation_id)
+        text = format_markdown_for_slack(title, mention_allowlist=frozenset())
+        message_id = await self._gateway.post_message(channel_id, text, thread_ts=None)
+        self._remember_sent(channel_id, message_id, channel_id)
+        target = f"{channel_id}:{message_id}"
+        result = await self.send_message(target, instructions)
+        if not result.success:
+            msg = "Could not post breakout instructions"
+            raise RuntimeError(msg)
+        return target
 
     async def send_tool_approval_prompt(self, conversation_id: str, text: str) -> SendResult:
         """Send a tool approval preview without activating user mentions."""
@@ -959,9 +997,10 @@ class SlackChannel:
                 context = "\n".join(
                     f"{sender}: {text}"
                     for sender, text in replies
-                    if sender in senders and not _contains_oauth_callback(text)
+                    if (self.config.include_other_thread_participants or sender in senders)
+                    and not _contains_oauth_callback(text)
                 )
-            except (SlackApiError, OSError, TimeoutError, ValueError):
+            except SlackApiError, OSError, TimeoutError, ValueError:
                 logger.warning("Could not read Slack thread context", exc_info=True)
                 context = "[Slack thread history unavailable; ask for context before acting.]"
             if context:
@@ -992,7 +1031,7 @@ class SlackChannel:
                 return
             try:
                 dm_id = await self._gateway.open_dm(inbound.sender_id)
-            except (SlackApiError, OSError, TimeoutError, ValueError):
+            except SlackApiError, OSError, TimeoutError, ValueError:
                 logger.warning("Could not open Slack DM for sender pairing", exc_info=True)
                 return
             message = ChannelMessage(
@@ -1055,34 +1094,63 @@ class SlackChannel:
     ) -> ChannelMessage:
         if not files or self.config.inbound_media_dir is None:
             return message
-        file = files[0]
-        if file.size > self.config.max_media_bytes:
-            logger.warning("Skipping Slack inbound media because it exceeds the size cap")
-            return with_media_error(
-                message,
-                f"media file is too large: {file.size} bytes exceeds {self.config.max_media_bytes}",
+        paths: list[str] = []
+        mime_types: list[str] = []
+        downloaded: list[_SlackFile] = []
+        errors: list[str] = []
+        for file in files:
+            if file.size > self.config.max_media_bytes:
+                logger.warning("Skipping Slack inbound media because it exceeds the size cap")
+                errors.append(
+                    f"media file is too large: {file.size} bytes "
+                    f"exceeds {self.config.max_media_bytes}"
+                )
+                continue
+            destination = self.config.inbound_media_dir / _inbound_media_filename(
+                message_id=message.message_id,
+                file=file,
             )
-        destination = self.config.inbound_media_dir / _inbound_media_filename(
-            message_id=message.message_id,
-            file=file,
+            try:
+                await asyncio.to_thread(
+                    download_slack_file,
+                    file.url,
+                    destination,
+                    token=self.config.bot_token,
+                    timeout=self.config.request_timeout_seconds,
+                    max_bytes=self.config.max_media_bytes,
+                )
+            except (ChannelMediaError, OSError, urllib.error.URLError, TimeoutError) as error:
+                logger.warning("Skipping Slack inbound media after download failure")
+                errors.append(str(error))
+                continue
+            paths.append(str(destination))
+            downloaded.append(file)
+            mime_types.append(
+                file.mimetype
+                or mimetypes.guess_type(destination.name)[0]
+                or "application/octet-stream"
+            )
+        if errors:
+            message = with_media_error(message, "; ".join(errors))
+        message = message_with_media_paths(message, media_paths=paths, mime_types=mime_types)
+        if not downloaded:
+            return message
+        primary = next(
+            (
+                index
+                for index, file in enumerate(downloaded)
+                if _file_media_type(file) != "document"
+            ),
+            0,
         )
-        try:
-            await asyncio.to_thread(
-                download_slack_file,
-                file.url,
-                destination,
-                token=self.config.bot_token,
-                timeout=self.config.request_timeout_seconds,
-                max_bytes=self.config.max_media_bytes,
-            )
-        except (ChannelMediaError, OSError, urllib.error.URLError, TimeoutError) as error:
-            logger.warning("Skipping Slack inbound media after download failure")
-            return with_media_error(message, str(error))
-        mime_type = file.mimetype or mimetypes.guess_type(destination.name)[0]
-        return message_with_media_paths(
+        return replace(
             message,
-            media_paths=[str(destination)],
-            mime_types=[mime_type] if mime_type else [],
+            metadata={
+                **message.metadata,
+                "media_type": _file_media_type(downloaded[primary]),
+                "mime_type": mime_types[primary],
+                "media_path": paths[primary],
+            },
         )
 
 
@@ -1182,8 +1250,20 @@ def download_slack_file(
 
 
 def _is_file_host_url(url: str) -> bool:
-    parsed = urllib.parse.urlsplit(url)
-    return parsed.scheme == "https" and parsed.hostname == _FILE_HOST
+    if "\\" in url:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        request = urllib.request.Request(url)  # noqa: S310  # parsed for validation, never sent
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname == _FILE_HOST
+        and parsed.username is None
+        and parsed.password is None
+        and request.host == parsed.netloc
+    )
 
 
 def _build_opener() -> urllib.request.OpenerDirector:
@@ -1198,17 +1278,8 @@ def _write_capped(
     expected: int | None,
 ) -> None:
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # `O_NOFOLLOW` stops a planted symlink from redirecting the write elsewhere.
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-    descriptor = os.open(destination, flags, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as file:
-            _copy_capped(response, file, max_bytes=max_bytes, expected=expected)
-    except BaseException:
-        # Any failure, including a timeout or reset mid-body, must not leave a
-        # partial private file behind.
-        destination.unlink(missing_ok=True)
-        raise
+    with open_private_writer(destination, exclusive=False) as file:
+        _copy_capped(response, file, max_bytes=max_bytes, expected=expected)
 
 
 def _copy_capped(
@@ -1493,7 +1564,10 @@ def _message_metadata(inbound: _SlackInboundMessage) -> dict[str, object]:
     if not inbound.is_dm:
         metadata["history_chat"] = inbound.channel_id
     if inbound.files:
-        file = inbound.files[0]
+        file = next(
+            (file for file in inbound.files if _file_media_type(file) != "document"),
+            inbound.files[0],
+        )
         metadata["media_type"] = _file_media_type(file)
         if file.mimetype:
             metadata["mime_type"] = file.mimetype

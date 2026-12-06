@@ -153,14 +153,13 @@ class TestSubagentMiddlewareInit:
         with pytest.raises(ValueError, match="invalid mode 'dynamic'"):
             SubAgentMiddleware(backend=StateBackend(), subagents=[invalid_spec])
 
-    @pytest.mark.parametrize("mode", ["isolated", "handoff"])
-    def test_accepts_isolated_subagent_mode(self, mode: str) -> None:
-        """`handoff` is a legacy alias for `isolated`; neither forks the parent."""
+    def test_accepts_isolated_subagent_mode(self) -> None:
+        """An isolated subagent does not fork the parent."""
         spec: Any = {
             "name": "worker",
             "description": "Does work.",
             "runnable": RunnableLambda(lambda _state: {"messages": [AIMessage(content="done")]}),
-            "mode": mode,
+            "mode": "isolated",
         }
 
         SubAgentMiddleware(backend=StateBackend(), subagents=[spec])
@@ -168,8 +167,11 @@ class TestSubagentMiddlewareInit:
         assert not _is_forked_subagent(spec)
         assert not _is_forked_compiled_subagent(spec)
 
-    def test_forked_subagent_appends_its_own_system_prompt(self) -> None:
-        """A fork's `system_prompt` is appended to the inherited one, not a replacement."""
+    def test_forked_subagent_sends_its_own_system_prompt_with_the_task(self) -> None:
+        """A fork passes its own instructions after the parent messages to the model.
+
+        Provider serialization and cache hits are not exercised by this fake model.
+        """
         parent_model = GenericFakeChatModel(
             messages=iter(
                 [
@@ -200,7 +202,11 @@ class TestSubagentMiddlewareInit:
 
         agent.invoke({"messages": [HumanMessage(content="start")]}, {"recursion_limit": 25})
 
-        assert worker_model.call_history[0]["messages"][0].text == "PARENT_PROMPT\n\nFORK_EXTRA"
+        parent_request = parent_model.call_history[0]["messages"]
+        *fork_prefix, fork_task = worker_model.call_history[0]["messages"]
+        assert fork_prefix == parent_request
+        assert "FORK_EXTRA" in fork_task.text
+        assert fork_task.text.endswith("continue")
 
     def test_rejects_skills_on_forked_subagent(self) -> None:
         invalid_spec: Any = {

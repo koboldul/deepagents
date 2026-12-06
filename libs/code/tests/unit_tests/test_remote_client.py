@@ -38,9 +38,39 @@ _COMPACTED_RESULT = {
 """A well-formed `compacted` result, for tests that perturb one field."""
 
 
-# ---------------------------------------------------------------------------
-# _prepare_config
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+async def test_local_sdk_clients_bypass_proxies(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    """Both real RemoteGraph clients keep local API traffic off the proxy."""
+    import httpx
+
+    monkeypatch.setenv("HTTP_PROXY", "http://company-gateway:8080")
+    monkeypatch.setenv("http_proxy", "http://company-gateway:8080")
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv("no_proxy", "")
+    direct = MagicMock(side_effect=lambda _: httpx.Response(200, json={}))
+    proxy = MagicMock(return_value=httpx.Response(502))
+    for client_type in (httpx.Client, httpx.AsyncClient):
+        monkeypatch.setattr(
+            client_type,
+            "_init_transport",
+            MagicMock(return_value=httpx.MockTransport(direct)),
+        )
+        monkeypatch.setattr(
+            client_type,
+            "_init_proxy_transport",
+            MagicMock(return_value=httpx.MockTransport(proxy)),
+        )
+    graph = RemoteAgent(f"http://{host}:43210")._get_graph()
+    try:
+        assert await graph.client.http.get("/ok") == {}
+        assert graph.sync_client.http.get("/ok") == {}
+        assert direct.call_count == 2
+        proxy.assert_not_called()
+    finally:
+        await graph.client.aclose()
+        graph.sync_client.close()
 
 
 class TestPrepareConfig:
@@ -63,6 +93,42 @@ class TestPrepareConfig:
 
 
 class TestConvertMessageData:
+    @pytest.mark.parametrize(
+        "metadata",
+        [{}, {"chunk_position": None}, {"chunk_position": "last"}],
+        ids=["missing", "nonterminal", "terminal"],
+    )
+    def test_ai_message_preserves_chunk_position(
+        self, metadata: dict[str, str | None]
+    ) -> None:
+        """Remote chunks retain their explicit message-completion boundary."""
+        msg = _convert_message_data(
+            {"type": "AIMessageChunk", "content": "hello", "id": "m1", **metadata}
+        )
+        assert isinstance(msg, AIMessageChunk)
+        assert msg.chunk_position == metadata.get("chunk_position")
+        assert msg.content == "hello"
+
+    @pytest.mark.parametrize("content", ["", "The answer"])
+    def test_ai_reasoning_matches_restored_history(self, content: str) -> None:
+        """Live chunks expose the same provider reasoning as restored messages."""
+        from langchain_core.messages import AIMessage
+
+        data = {
+            "type": "ai",
+            "content": content,
+            "additional_kwargs": {"reasoning_content": "Checking the answer"},
+        }
+        restored = AIMessage(**data)
+        live = _convert_message_data(data)
+
+        assert isinstance(live, AIMessageChunk)
+        assert live.content_blocks == restored.content_blocks
+        assert live.content_blocks[0] == {
+            "type": "reasoning",
+            "reasoning": "Checking the answer",
+        }
+
     def test_ai_message_with_tool_call_chunks(self) -> None:
         msg = _convert_message_data(
             {
@@ -118,6 +184,23 @@ class TestConvertMessageData:
         )
         assert isinstance(msg, ToolMessage)
         assert msg.additional_kwargs[AUTO_DENIED_METADATA_KEY] is True
+
+    def test_human_message_keeps_pinned_skill_marker(self) -> None:
+        """The TUI fills a live skill row only from a recognizable pin."""
+        from deepagents_code.skills.invocation import pinned_skill_parts
+
+        msg = _convert_message_data(
+            {
+                "type": "human",
+                "content": '<skill name="review" path="/s/SKILL.md">\nDo it.\n</skill>',
+                "id": "m5",
+                "additional_kwargs": {
+                    "lc_source": "pinned_skill",
+                    "skill": {"name": "review", "description": "Review code"},
+                },
+            }
+        )
+        assert pinned_skill_parts(msg) == ("review", "Review code", "Do it.")
 
     def test_tool_message_additional_kwargs_defaults_to_empty(self) -> None:
         """A missing or non-dict `additional_kwargs` does not discard the message."""
@@ -177,7 +260,9 @@ def _make_agent(
     events: Sequence[tuple[tuple[str, ...], str, Any]],
 ) -> RemoteAgent:
     """Create a RemoteAgent with a mock RemoteGraph yielding events."""
-    agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+    agent = RemoteAgent(
+        url="http://localhost:8123", graph_name="agent", local_ownership=False
+    )
     mock_graph = MagicMock()
 
     async def fake_astream(  # noqa: RUF029
@@ -198,56 +283,93 @@ def _config() -> dict[str, Any]:
     return {"configurable": {"thread_id": _TEST_THREAD_ID}}
 
 
-def _make_capturing_agent() -> tuple[RemoteAgent, dict[str, Any]]:
-    """RemoteAgent whose mock graph records the kwargs passed to `astream`."""
-    agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
-    captured: dict[str, Any] = {}
-    mock_graph = MagicMock()
-
-    async def fake_astream(  # noqa: RUF029
-        input: Any,  # noqa: A002, ANN401, ARG001
-        **kwargs: Any,
-    ) -> Any:  # noqa: ANN401
-        captured.update(kwargs)
-        for ev in ():  # async generator that yields nothing
-            yield ev
-
-    mock_graph.astream = fake_astream
-    mock_graph.client.http.get = AsyncMock(return_value={"cost": None})
-    agent._graph = mock_graph
-    agent._workspaces[_TEST_THREAD_ID] = {"workspace_id": "test-workspace"}
-    return agent, captured
-
-
-class TestRemoteAgentReplicaForwarding:
-    """`astream` forwards the LangSmith replica project to the server SDK.
-
-    The server mirrors a run to an extra project only via the SDK's
-    `langsmith_tracing` field, so these lock the exact kwarg name and payload
-    shape `RemoteGraph.astream` (and thus `client.runs.stream`) expects.
-
-    `test_forwards_replica_project` / `test_no_kwarg_when_unset` assert the
-    payload against a mock graph that swallows any kwarg, so they verify only
-    the `RemoteAgent` side of the contract. `test_sdk_accepts_langsmith_tracing`
-    pins the *other* side — that the real SDK still accepts the kwarg and shape —
-    so a future SDK rename surfaces here rather than silently dropping replicas.
-    """
-
-    async def test_forwards_replica_project(self, monkeypatch) -> None:
-        """A configured replica is passed through as `langsmith_tracing`."""
-        monkeypatch.setenv(LANGSMITH_REPLICA_PROJECTS, "mason-dual-trace")
-        agent, captured = _make_capturing_agent()
-        async for _ in agent.astream({"messages": []}, config=_config()):
-            pass
-        assert captured["langsmith_tracing"] == {"project_name": "mason-dual-trace"}
-
-
 # ---------------------------------------------------------------------------
 # RemoteAgent — astream delegation
 # ---------------------------------------------------------------------------
 
 
 class TestRemoteAgentAstream:
+    @pytest.mark.parametrize(
+        "replica_project", ["", "stream-replica"], ids=["no-replica", "replica"]
+    )
+    @pytest.mark.parametrize(
+        ("local_ownership", "resume"), [(False, False), (True, False), (True, True)]
+    )
+    async def test_stream_request_preserves_workspace_ownership_and_replica(
+        self,
+        tmp_path,
+        monkeypatch: pytest.MonkeyPatch,
+        local_ownership: bool,
+        resume: bool,
+        replica_project: str,
+    ) -> None:
+        """Run and resume requests carry workspace, ownership, and tracing settings."""
+        import json
+
+        import httpx
+        from langgraph.pregel.remote import RemoteGraph
+        from langgraph.types import Command
+        from langgraph_sdk.client import LangGraphClient
+
+        from deepagents_code import sessions
+        from deepagents_code.thread_ownership import OWNER_KEY, held_lease, release_all
+
+        monkeypatch.setattr(sessions, "get_db_path", lambda: tmp_path / "sessions.db")
+        monkeypatch.setenv(LANGSMITH_REPLICA_PROJECTS, replica_project)
+        workspace = {"workspace_id": "test-workspace"}
+        config = _config()
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == f"/threads/{_TEST_THREAD_ID}/runs/stream"
+            payload = json.loads(request.content)
+            assert payload["context"] == {"workspace": workspace}
+            if replica_project:
+                assert payload["langsmith_tracer"] == {"project_name": replica_project}
+            else:
+                assert "langsmith_tracer" not in payload
+            # langgraph-api rejects nonempty configurable together with context.
+            assert not payload["config"].get("configurable")
+            lease = held_lease(_TEST_THREAD_ID)
+            if local_ownership:
+                assert lease is not None
+                assert request.headers[OWNER_KEY] == lease.token
+            else:
+                assert lease is None
+                assert OWNER_KEY not in request.headers
+            assert request.headers["x-custom"] == "preserved"
+            if resume:
+                assert payload["command"]["resume"] == "approved"
+            else:
+                assert payload["input"] == {"messages": []}
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b'event: updates\ndata: {"agent": {"done": true}}\n\n',
+            )
+
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(respond),
+                base_url="http://test",
+                headers={"x-custom": "preserved"},
+            ) as client:
+                agent = RemoteAgent("http://test", local_ownership=local_ownership)
+                agent._graph = RemoteGraph("agent", client=LangGraphClient(client))
+                agent._workspaces[_TEST_THREAD_ID] = workspace
+                result = [
+                    event
+                    async for event in agent.astream(
+                        Command(resume="approved") if resume else {"messages": []},
+                        config=config,
+                        stream_mode=["updates"],
+                        subgraphs=True,
+                    )
+                ]
+            assert result == [((), "updates", {"agent": {"done": True}})]
+            assert config == _config()
+        finally:
+            release_all()
+
     async def test_updates_with_interrupt_converted(self) -> None:
         """Interrupt dicts in updates events are converted to Interrupt."""
         from langgraph.types import Interrupt
@@ -585,7 +707,9 @@ class TestRemoteAgentCancelActiveRuns:
     """`acancel_active_runs` exposes best-effort remote run cancellation."""
 
     async def test_cancels_running_and_pending_runs(self) -> None:
-        agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+        agent = RemoteAgent(
+            url="http://localhost:8123", graph_name="agent", local_ownership=False
+        )
         runs_list = AsyncMock(
             side_effect=[
                 [{"run_id": "run-1"}],
@@ -612,7 +736,9 @@ class TestRemoteAgentCancelActiveRuns:
         }
 
     async def test_raises_when_thread_id_missing(self) -> None:
-        agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+        agent = RemoteAgent(
+            url="http://localhost:8123", graph_name="agent", local_ownership=False
+        )
         with pytest.raises(ValueError, match="thread_id"):
             await agent.acancel_active_runs({"configurable": {}})
 
@@ -637,7 +763,9 @@ class TestRemoteAgentUpdateStateConflictRecovery:
         runs_cancel: AsyncMock,
         update_side_effect: list[Any],
     ) -> tuple[RemoteAgent, MagicMock]:
-        agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+        agent = RemoteAgent(
+            url="http://localhost:8123", graph_name="agent", local_ownership=False
+        )
         mock_graph = MagicMock()
         mock_graph.aupdate_state = AsyncMock(side_effect=update_side_effect)
         mock_runs = MagicMock()
@@ -650,7 +778,9 @@ class TestRemoteAgentUpdateStateConflictRecovery:
         return agent, mock_graph
 
     async def test_recovery_write_is_distinguished_for_server_tracing(self) -> None:
-        agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+        agent = RemoteAgent(
+            url="http://localhost:8123", graph_name="agent", local_ownership=False
+        )
         mock_graph = MagicMock()
         mock_graph.aupdate_state = AsyncMock()
         agent._graph = mock_graph
@@ -665,7 +795,9 @@ class TestRemoteAgentUpdateStateConflictRecovery:
         )
 
     async def test_normal_write_has_no_recovery_header(self) -> None:
-        agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+        agent = RemoteAgent(
+            url="http://localhost:8123", graph_name="agent", local_ownership=False
+        )
         mock_graph = MagicMock()
         mock_graph.aupdate_state = AsyncMock()
         agent._graph = mock_graph
@@ -803,7 +935,9 @@ class TestRemoteAgentUpdateStateConflictRecovery:
         assert mock_graph.aupdate_state.await_count == 2
 
     async def test_validate_client_raises_skips_cancel_and_retries(self) -> None:
-        agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+        agent = RemoteAgent(
+            url="http://localhost:8123", graph_name="agent", local_ownership=False
+        )
         mock_graph = MagicMock()
         mock_graph.aupdate_state = AsyncMock(
             side_effect=[_conflict_error(), _conflict_error()]
@@ -928,7 +1062,9 @@ def _idle_state() -> SimpleNamespace:
 class TestRemoteAgentAbandonPendingWork:
     def _agent_with_states(self, *states: Any) -> tuple[RemoteAgent, MagicMock]:
         """RemoteAgent whose mock graph returns `states` from successive reads."""
-        agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+        agent = RemoteAgent(
+            url="http://localhost:8123", graph_name="agent", local_ownership=False
+        )
         mock_client = MagicMock()
         mock_client.runs.list = AsyncMock(return_value=[])
         mock_graph = MagicMock()
@@ -992,7 +1128,9 @@ class TestRemoteAgentAbandonPendingWork:
 
 class TestRemoteAgentStore:
     async def test_aput_store_item_uses_unindexed_put(self) -> None:
-        agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+        agent = RemoteAgent(
+            url="http://localhost:8123", graph_name="agent", local_ownership=False
+        )
         store = SimpleNamespace(put_item=AsyncMock())
         client = SimpleNamespace(store=store)
         graph = MagicMock()
@@ -1012,7 +1150,9 @@ class TestRemoteAgentStore:
         self,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+        agent = RemoteAgent(
+            url="http://localhost:8123", graph_name="agent", local_ownership=False
+        )
         store = SimpleNamespace(put_item=AsyncMock(side_effect=RuntimeError("boom")))
         client = SimpleNamespace(store=store)
         graph = MagicMock()
@@ -1033,7 +1173,9 @@ class TestRemoteAgentEnsureThread:
 
     async def test_creates_thread_with_do_nothing(self) -> None:
         """Creates the remote thread idempotently before cold-resume updates."""
-        agent = RemoteAgent(url="http://localhost:8123", graph_name="agent")
+        agent = RemoteAgent(
+            url="http://localhost:8123", graph_name="agent", local_ownership=False
+        )
         mock_threads = MagicMock()
         mock_threads.create = AsyncMock()
         mock_client = MagicMock()
@@ -1151,7 +1293,7 @@ class TestRemoteAgentWorkspace:
     """Workspace bindings stay thread-scoped and require explicit launch state."""
 
     async def test_bindings_are_cached_per_thread(self) -> None:
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         post = AsyncMock(
             side_effect=[
                 {"workspace": {"workspace_id": "first"}},
@@ -1186,7 +1328,7 @@ class TestRemoteAgentWorkspace:
         }
 
     async def test_binding_can_defer_policy_to_external_server(self) -> None:
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         post = AsyncMock(return_value={"workspace": {"workspace_id": "remote"}})
         graph = SimpleNamespace(client=SimpleNamespace(http=SimpleNamespace(post=post)))
         agent.set_workspace("/workspace/project")
@@ -1205,7 +1347,7 @@ class TestRemoteAgentWorkspace:
     async def test_switch_preserves_destination_binding_and_returns_metadata(
         self,
     ) -> None:
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         agent.set_workspace("/workspace/old")
         agent._workspaces["old"] = {"workspace_id": "old"}
         post = AsyncMock(
@@ -1242,7 +1384,7 @@ class TestRemoteAgentWorkspace:
         assert info[0].tools[0].name == "search"
 
     async def test_switch_failure_preserves_workspace_state(self) -> None:
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         agent.set_workspace("/workspace/old")
         agent._workspaces["old"] = {"workspace_id": "old"}
         graph = SimpleNamespace(
@@ -1263,13 +1405,13 @@ class TestRemoteAgentWorkspace:
         assert agent._workspaces == {"old": {"workspace_id": "old"}}
 
     def test_policy_and_fingerprint_must_be_configured_together(self) -> None:
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
 
         with pytest.raises(ValueError, match="configured together"):
             agent.set_workspace("/workspace/project", {"enable_shell": True})
 
     async def test_binding_requires_explicit_workspace(self) -> None:
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
 
         with pytest.raises(RuntimeError, match="not configured"):
             await agent._workspace_for_thread(
@@ -1307,7 +1449,7 @@ class TestServerOffload:
 
         http = SimpleNamespace(post=AsyncMock(side_effect=post))
         graph = _offload_graph(http)
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
 
         with patch.object(agent, "_get_graph", return_value=graph):
             task = asyncio.create_task(
@@ -1360,7 +1502,7 @@ class TestServerOffload:
         graph = _offload_graph(http)
         graph.client.threads.create.side_effect = record_create
 
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         with patch.object(agent, "_get_graph", return_value=graph):
             await agent.aoffload(
                 config={"configurable": {"thread_id": "thread"}},
@@ -1374,7 +1516,7 @@ class TestServerOffload:
         assert create_kwargs["if_exists"] == "do_nothing"
 
     async def test_fulfills_hook_and_returns_typed_result(self) -> None:
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         result = {
             "status": "compacted",
             "messages_offloaded": 2,
@@ -1416,6 +1558,7 @@ class TestServerOffload:
         assert first["context"] == {
             "model": "test:model",
             "workspace": {"workspace_id": "test-workspace"},
+            "offload_trigger": "manual",
         }
         assert "messages" not in first
         assert first["operation_id"] == second["operation_id"]
@@ -1462,7 +1605,7 @@ class TestServerOffload:
         )
         payload = build_hook_interrupt_payload(request)
 
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         result = {
             "status": "compacted",
             "messages_offloaded": 1,
@@ -1499,7 +1642,7 @@ class TestServerOffload:
 
     async def test_non_compacted_result_needs_no_statistics(self) -> None:
         """`empty`/`noop`/`denied` results carry no stats the renderer reads."""
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         result = {"status": "denied", "error": "Blocked by a compaction hook"}
         http = SimpleNamespace(
             post=AsyncMock(return_value={"status": "complete", "result": result})
@@ -1536,7 +1679,7 @@ class TestServerOffload:
             transport=httpx.MockTransport(older_server), base_url="http://test"
         ) as client:
             http = SimpleNamespace(post=LangGraphClient(client).http.post)
-            agent = RemoteAgent("http://test")
+            agent = RemoteAgent("http://test", local_ownership=False)
             with patch.object(agent, "_get_graph", return_value=_offload_graph(http)):
                 if handoff:
                     with pytest.raises(RuntimeError, match=r"/handoff.*upgrade"):
@@ -1556,7 +1699,7 @@ class TestServerOffload:
         assert compacted is not handoff
 
     async def test_handoff_result_requires_summary_and_transcript(self) -> None:
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         result = {"status": "summarized", "archive_path": "/t.md"}
         http = SimpleNamespace(
             post=AsyncMock(return_value={"status": "complete", "result": result})
@@ -1579,7 +1722,7 @@ class TestServerOffload:
         """Exhaustion must be diagnosable and must not assert a cause."""
         from deepagents_code.client.remote_client import _OFFLOAD_MAX_RESUME_ROUNDS
 
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         counter = itertools.count()
 
         async def _always_interrupt(  # noqa: RUF029  # must be awaitable
@@ -1622,7 +1765,7 @@ class TestServerOffload:
         """
         from deepagents_code.client.remote_client import _OFFLOAD_MAX_RESUME_ROUNDS
 
-        agent = RemoteAgent("http://localhost:1234")
+        agent = RemoteAgent("http://localhost:1234", local_ownership=False)
         counter = itertools.count()
 
         async def _always_interrupt(  # noqa: RUF029  # must be awaitable
@@ -1673,7 +1816,7 @@ async def test_btw_stream_delivers_fragments_and_closes_transport(
     cost.update(total_cost_usd=0.5, request_count=1)
 
     class Body(AsyncByteStream):
-        async def __aiter__(self) -> AsyncGenerator[bytes, None]:
+        async def __aiter__(self) -> AsyncGenerator[bytes]:
             yield b'event: text\ndata: "First "\n\n'
             await release.wait()
             if outcome == "complete":

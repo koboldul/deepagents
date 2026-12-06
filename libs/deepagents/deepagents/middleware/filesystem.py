@@ -12,6 +12,7 @@ import uuid
 import warnings
 from binascii import Error as BinasciiError
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Final, Literal, NotRequired, cast
@@ -32,11 +33,12 @@ from langchain.agents.middleware.types import (
 from langchain.tools import ToolRuntime
 from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.exceptions import ModelInvalidRequestError
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage, ToolMessage, add_notification_metadata
 from langchain_core.messages.content import ContentBlock
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.channels.delta import DeltaChannel
 from langgraph.channels.untracked_value import UntrackedValue
+from langgraph.errors import GraphBubbleUp
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 from pydantic import BaseModel, Field
@@ -81,17 +83,19 @@ from deepagents.backends.utils import (
     format_grep_matches,
     regex_literal_hint,
     sanitize_tool_call_id as sanitize_tool_call_id,
+    to_posix_path,
     truncate_if_too_long,
     validate_path,
 )
 from deepagents.middleware._blob_offload import (
     _BLOB_PAYLOADS_KEY,
     _ahydrate_messages,
-    _aoffload_human_messages,
+    _aoffload_history_messages,
     _aoffload_tool_result,
     _hydrate_messages,
-    _offload_human_messages,
+    _offload_history_messages,
     _offload_tool_result,
+    _tool_blob_store,
 )
 from deepagents.middleware._message_eviction import (
     _TOO_LARGE_TOOL_MSG,
@@ -158,8 +162,14 @@ def __getattr__(name: str) -> str:
     raise AttributeError(msg)
 
 
-_FS_WCMATCH_FLAGS = wcglob.BRACE | wcglob.GLOBSTAR
-"""wcmatch flags enabling brace expansion and `**` globstar recursion."""
+_FS_WCMATCH_FLAGS = wcglob.BRACE | wcglob.GLOBSTAR | wcglob.DOTGLOB
+"""wcmatch flags for permission matching: brace expansion, `**` recursion, and dotfiles.
+
+`DOTGLOB` makes `*` and `**` match leading-dot names, so a rule like `/**` also covers
+`/.env` and `/secrets/.ssh/key`. Without it, hidden paths would slip past wildcard
+`deny`/`interrupt` rules. This is deliberately broader than the `glob` tool's discovery
+semantics (see `backends/utils.py`), which skip dotfiles unless the pattern names them.
+"""
 
 _SYNC_GLOB_WORKERS = 4
 """Thread-pool size for synchronous glob operations."""
@@ -182,6 +192,9 @@ _FILE_MUTATION_TOOLS: Final = frozenset({"write_file", "edit_file", "delete"})
 
 _READ_FILE_MEDIA_RESULT: Final = "read_file_media_result"
 """`additional_kwargs` key marking synthetic `HumanMessage` media from `read_file`."""
+
+_READ_FILE_MEDIA_SOURCE: Final = "read_file_media"
+"""`lc_source` of the synthetic `HumanMessage` carrying `read_file` media."""
 
 _VIDEO_SAMPLING_RATE: Final = 0.5
 """Seconds between sampled frames when extracting stills from a video."""
@@ -264,13 +277,20 @@ def _replace_rejected_file_content(messages: list[AnyMessage]) -> list[AnyMessag
     """Replace only multimodal reads since the latest model response."""
     last_response = next((index for index in range(len(messages) - 1, -1, -1) if isinstance(messages[index], AIMessage)), -1)
     return [
-        message.model_copy(update={"content": "Unsupported content. The file may be invalid, too large, or of an unsupported mime-type."})
+        _without_media(message)
         if index > last_response
-        and (_is_read_file_media_result(message) or (isinstance(message, ToolMessage) and message.name == "read_file"))
+        and (_is_read_file_media_result(message) or isinstance(message, ToolMessage))
         and any(block["type"] in _MULTIMODAL_BLOCK_TYPES for block in message.content_blocks)
         else message
         for index, message in enumerate(messages)
     ]
+
+
+def _without_media(message: AnyMessage) -> AnyMessage:
+    """Replace media with a notice, keeping a tool result's other blocks."""
+    notice = "Unsupported content. The file may be invalid, too large, or of an unsupported mime-type."
+    kept = [block for block in message.content_blocks if block["type"] not in _MULTIMODAL_BLOCK_TYPES] if isinstance(message, ToolMessage) else []
+    return message.model_copy(update={"content": [*kept, {"type": "text", "text": notice}] if kept else notice})
 
 
 def _handle_video_read(
@@ -328,13 +348,17 @@ def _handle_video_read(
         additional_kwargs={"read_file_path": validated_path, "read_file_frame_count": frame_count},
         status="success",
     )
-    media_message = HumanMessage(
-        content_blocks=blocks,
-        additional_kwargs={
-            _READ_FILE_MEDIA_RESULT: True,
-            "read_file_path": validated_path,
-            "read_file_tool_call_id": tool_call_id,
-        },
+    media_message = add_notification_metadata(
+        HumanMessage(
+            content_blocks=blocks,
+            additional_kwargs={
+                _READ_FILE_MEDIA_RESULT: True,
+                "read_file_path": validated_path,
+                "read_file_tool_call_id": tool_call_id,
+            },
+        ),
+        source=_READ_FILE_MEDIA_SOURCE,
+        data={"path": validated_path, "tool_call_id": tool_call_id},
     )
     return Command(
         update={
@@ -364,7 +388,12 @@ def _get_read_file_type(path: str, *, video_enabled: bool) -> FileType:
 
 @dataclass
 class FilesystemPermission:
-    """A single access rule for filesystem operations."""
+    """A single access rule for filesystem operations.
+
+    With `FilesystemBackend` (directly or behind a `CompositeBackend` route),
+    rules are matched against both the requested path and its symlink-resolved
+    target; a deny on either blocks the call.
+    """
 
     operations: list[FilesystemOperation]
     paths: list[str]
@@ -385,7 +414,20 @@ class FilesystemPermission:
     """
 
     def __post_init__(self) -> None:
-        """Validate permission path patterns."""
+        """Validate permission modes, operations, and path patterns."""
+        if self.mode not in ("allow", "deny", "interrupt"):
+            msg = f"Permission mode must be 'allow', 'deny', or 'interrupt': {self.mode!r}"
+            raise ValueError(msg)
+        if isinstance(self.operations, str):
+            msg = "Permission operations must be a list, not a string; use ['read'] or ['write']"
+            raise TypeError(msg)
+        if not self.operations:
+            msg = "Permission operations must not be empty"
+            raise ValueError(msg)
+        for operation in self.operations:
+            if operation not in ("read", "write"):
+                msg = f"Permission operation must be 'read' or 'write': {operation!r}"
+                raise ValueError(msg)
         for path in self.paths:
             if not path.startswith("/"):
                 msg = f"Permission path must start with '/': {path!r}"
@@ -410,6 +452,129 @@ def _check_fs_permission(
         if any(wcglob.globmatch(path, pattern, flags=_FS_WCMATCH_FLAGS) for pattern in rule.paths):
             return rule.mode
     return "allow"
+
+
+def _resolve_real_path(backend: BackendProtocol, path: str) -> str:
+    """Resolve `path` through symlinks for backends on a real filesystem, and re-validate it.
+
+    Other backends have no path aliasing, so `path` is returned unchanged.
+    """
+    if isinstance(backend, CompositeBackend):
+        routed, routed_path, route_prefix = _route_for_path(default=backend.default, sorted_routes=backend.sorted_routes, path=path)
+        resolved = _resolve_real_path(routed, routed_path)
+        return resolved if route_prefix is None else validate_path(route_prefix.rstrip("/") + resolved)
+    if isinstance(backend, FilesystemBackend):
+        return validate_path(backend._real_path(path))
+    return path
+
+
+def _permission_error(
+    rules: list[FilesystemPermission],
+    operation: FilesystemOperation,
+    backend: BackendProtocol,
+    validated_path: str,
+) -> str | None:
+    """Return an error if `validated_path` or its resolved target is denied, or it can't be resolved."""
+    if _check_fs_permission(rules, operation, validated_path) == "deny":
+        return f"Error: permission denied for {operation} on {validated_path}"
+    return _resolved_permission_error(rules, operation, backend, validated_path)
+
+
+def _resolved_permission_error(
+    rules: list[FilesystemPermission],
+    operation: FilesystemOperation,
+    backend: BackendProtocol,
+    validated_path: str,
+) -> str | None:
+    """Return an error if `validated_path`'s resolved target is denied, or it can't be resolved."""
+    if not rules:
+        return None
+    try:
+        real = _resolve_real_path(backend, validated_path)
+    except (ValueError, OSError, RuntimeError):
+        return f"Error: cannot resolve {validated_path}"
+    if real != validated_path and _check_fs_permission(rules, operation, real) == "deny":
+        return f"Error: permission denied for {operation} on {validated_path} (resolves to {real})"
+    return None
+
+
+def _delete_permission_error(
+    rules: list[FilesystemPermission],
+    backend: BackendProtocol,
+    validated_path: str,
+    *,
+    has_descendants: bool,
+) -> str | None:
+    """Return an error if deleting `validated_path` would remove a denied target.
+
+    The full resolved path is checked too, including a symlink leaf.
+    """
+    if denying_patterns := _find_delete_deny_patterns(rules, validated_path, has_descendants=has_descendants):
+        return f"Error: permission denied for write on {validated_path} (matches deny rule(s): {', '.join(denying_patterns)})"
+    if not rules:
+        return None
+    try:
+        real = _resolve_real_path(backend, validated_path)
+    except (ValueError, OSError, RuntimeError):
+        return f"Error: cannot resolve {validated_path}"
+    if real != validated_path and _find_delete_deny_patterns(rules, real, has_descendants=has_descendants):
+        return f"Error: permission denied for write on {validated_path} (resolves to {real})"
+    return None
+
+
+def _is_denied(
+    rules: list[FilesystemPermission],
+    operation: FilesystemOperation,
+    path: str,
+    backend: BackendProtocol | None,
+    scope: list[str] | None = None,
+) -> bool:
+    """Whether `path` or, when `backend` is given, its resolved target is denied.
+
+    Paths the backend cannot resolve count as denied. With `scope`, so does a
+    path or target that needs approval outside every root in `scope`.
+    """
+    if _check_fs_permission(rules, operation, path) == "deny":
+        return True
+    candidates = [path]
+    if backend is not None:
+        try:
+            real = _resolve_real_path(backend, path)
+        except (ValueError, OSError, RuntimeError):
+            return True
+        candidates += [real.rstrip("/") + "/", real] if path.endswith("/") else [real]
+    if any(_check_fs_permission(rules, operation, p) == "deny" for p in candidates[1:]):
+        return True
+    return scope is not None and any(
+        _check_fs_permission(rules, operation, p) == "interrupt" and not any(PurePosixPath(p).is_relative_to(root) for root in scope)
+        for p in candidates
+    )
+
+
+def _bulk_scope(
+    rules: list[FilesystemPermission],
+    backend: BackendProtocol,
+    path: str,
+    pattern: str | None = None,
+) -> list[str] | None:
+    """Return the roots a bulk call's `interrupt` decision covered, or `None` without `interrupt` rules.
+
+    The roots are `path` and its resolved target. A `glob` pattern can reach
+    outside `path`: an absolute one adds its anchor, one that climbs with `..`
+    adds `/`. Results reached through a symlink can resolve outside them.
+    """
+    if not any(rule.mode == "interrupt" and "read" in rule.operations for rule in rules):
+        return None
+    scope = [path]
+    with contextlib.suppress(ValueError, OSError, RuntimeError):
+        scope.append(_resolve_real_path(backend, path))
+    if pattern is not None:
+        posix_pattern = to_posix_path(pattern)
+        if posix_pattern.startswith("/"):
+            scope.append(_glob_anchor(pattern))
+        elif ".." in PurePosixPath(posix_pattern).parts:
+            scope.append("/")
+    return scope
 
 
 def _wildcard_delete_overlap(pattern: str, anchor: str, target: str) -> bool:
@@ -603,6 +768,8 @@ def _filter_paths_by_permission(
     rules: list[FilesystemPermission],
     operation: FilesystemOperation,
     paths: list[str],
+    *,
+    backend: BackendProtocol | None = None,
 ) -> list[str]:
     """Filter paths, removing only those denied by a rule.
 
@@ -611,10 +778,32 @@ def _filter_paths_by_permission(
     and its scope-aware predicate), so by the time result-filtering runs the
     user has already approved (or no rule matched). Filtering interrupt-mode
     results out here would silently empty the listing the user just approved.
+
+    When `backend` is given, each path's symlink-resolved target is checked too.
     """
     if not rules:
         return paths
-    return [p for p in paths if _check_fs_permission(rules, operation, p) != "deny"]
+    denied = _denied_lookup(rules, operation, backend)
+    return [p for p in paths if not denied(p)]
+
+
+def _denied_lookup(
+    rules: list[FilesystemPermission],
+    operation: FilesystemOperation,
+    backend: BackendProtocol | None,
+    scope: list[str] | None = None,
+) -> Callable[[str], bool]:
+    """Return `_is_denied` memoized per path, for filtering many results."""
+    if not rules:
+        return lambda _path: False
+    cache: dict[str, bool] = {}
+
+    def denied(path: str) -> bool:
+        if path not in cache:
+            cache[path] = _is_denied(rules, operation, path, backend, scope)
+        return cache[path]
+
+    return denied
 
 
 def _all_paths_scoped_to_routes(
@@ -640,13 +829,17 @@ def _filter_file_infos_by_permission(
     infos: list[FileInfo],
     *,
     operation: FilesystemOperation,
+    backend: BackendProtocol | None = None,
+    scope: list[str] | None = None,
 ) -> list[FileInfo]:
     """Filter file-info entries, removing only those denied by a rule.
 
     See `_filter_paths_by_permission` for why interrupt-mode entries
-    pass through.
+    pass through, and for `backend`. With `scope` (see `_bulk_scope`),
+    interrupt-mode entries outside it are removed too.
     """
-    return [fi for fi in infos if _check_fs_permission(rules, operation, fi.get("path", "")) != "deny"]
+    denied = _denied_lookup(rules, operation, backend, scope)
+    return [fi for fi in infos if not denied(fi.get("path", ""))]
 
 
 def _filter_grep_matches_by_permission(
@@ -654,13 +847,17 @@ def _filter_grep_matches_by_permission(
     matches: list[GrepMatch],
     *,
     operation: FilesystemOperation,
+    backend: BackendProtocol | None = None,
+    scope: list[str] | None = None,
 ) -> list[GrepMatch]:
     """Filter grep matches, removing only those denied by a rule.
 
     See `_filter_paths_by_permission` for why interrupt-mode entries
-    pass through.
+    pass through, and for `backend`. With `scope` (see `_bulk_scope`),
+    interrupt-mode entries outside it are removed too.
     """
-    return [m for m in matches if _check_fs_permission(rules, operation, m.get("path", "")) != "deny"]
+    denied = _denied_lookup(rules, operation, backend, scope)
+    return [m for m in matches if not denied(m.get("path", ""))]
 
 
 def _grep_backend(
@@ -693,6 +890,40 @@ async def _agrep_backend(
     return _apply_grep_max_count(result, max_count)
 
 
+GREP_LINE_CHAR_LIMIT = 2000
+"""Characters of a grep line shown to the model.
+
+Longer lines (minified JSON, offloaded tool results) show a window around the
+match instead, so one hit can't return the whole line.
+"""
+
+
+def _clip_grep_line(text: str, pattern: str) -> str:
+    """Clip `text` to a `GREP_LINE_CHAR_LIMIT` window centered on `pattern`.
+
+    Falls back to the head of the line when `pattern` isn't found in it, as for
+    context lines.
+    """
+    if len(text) <= GREP_LINE_CHAR_LIMIT:
+        return text
+    center = max(text.find(pattern), 0) + len(pattern) // 2
+    start = min(max(center - GREP_LINE_CHAR_LIMIT // 2, 0), len(text) - GREP_LINE_CHAR_LIMIT)
+    end = start + GREP_LINE_CHAR_LIMIT
+    before = f"[{start} chars clipped] " if start else ""
+    after = f" [{len(text) - end} chars clipped]" if end < len(text) else ""
+    return f"{before}{text[start:end]}{after}"
+
+
+def _clip_grep_match(match: GrepMatch, pattern: str) -> GrepMatch:
+    """Return `match` with its line and context lines clipped by `_clip_grep_line`."""
+    clipped: GrepMatch = {**match, "text": _clip_grep_line(match["text"], pattern)}
+    if "context_before" in match:
+        clipped["context_before"] = [{**c, "text": _clip_grep_line(c["text"], pattern)} for c in match["context_before"]]
+    if "context_after" in match:
+        clipped["context_after"] = [{**c, "text": _clip_grep_line(c["text"], pattern)} for c in match["context_after"]]
+    return clipped
+
+
 def _format_grep_tool_result(
     result: GrepResult,
     output_mode: Literal["files_with_matches", "content", "count"],
@@ -712,7 +943,7 @@ def _format_grep_tool_result(
     not when matches existed but were all redacted by read permissions (a
     redaction miss has nothing to do with regex syntax).
     """
-    matches = result.matches or []
+    matches = [_clip_grep_match(match, pattern) for match in result.matches or []]
     if result.error and not matches:
         return result.error, "error"
 
@@ -738,18 +969,24 @@ def _format_grep_tool_result(
 def _apply_permissions_to_ls_results(
     rules: list[FilesystemPermission],
     entries: list[FileInfo],
+    *,
+    backend: BackendProtocol | None = None,
+    scope: list[str] | None = None,
 ) -> list[str]:
     """Filter ls entries by permission and return their paths."""
-    filtered_entries = _filter_file_infos_by_permission(rules, entries, operation="read")
+    filtered_entries = _filter_file_infos_by_permission(rules, entries, operation="read", backend=backend, scope=scope)
     return [fi.get("path", "") for fi in filtered_entries]
 
 
 def _apply_permissions_to_glob_results(
     rules: list[FilesystemPermission],
     matches: list[FileInfo],
+    *,
+    backend: BackendProtocol | None = None,
+    scope: list[str] | None = None,
 ) -> list[str]:
     """Filter glob matches by permission and return their paths."""
-    filtered_infos = _filter_file_infos_by_permission(rules, matches, operation="read")
+    filtered_infos = _filter_file_infos_by_permission(rules, matches, operation="read", backend=backend, scope=scope)
     return [fi.get("path", "") for fi in filtered_infos]
 
 
@@ -949,7 +1186,7 @@ def _discard_task_result(task: asyncio.Future[Any]) -> None:
 
 
 DEFAULT_READ_OFFSET = 0
-DEFAULT_READ_LIMIT = 100
+DEFAULT_READ_LIMIT = 1000
 # Template for truncation message in read_file
 # {file_path} will be filled in at runtime
 READ_FILE_TRUNCATION_MSG = (
@@ -1383,22 +1620,22 @@ _IMAGE_PDF_PAGINATION_BULLET = "- For images and PDFs, pagination via `offset`/`
 """Multimodal bullet shared by both `read_file` descriptions (images/PDFs are not paginated)."""
 
 READ_FILE_TOOL_DESCRIPTION = _READ_FILE_TOOL_DESCRIPTION_TEMPLATE.format(
-    first_line="By default, it reads up to 100 lines starting from the beginning of the file",
+    first_line=f"By default, it reads up to {DEFAULT_READ_LIMIT} lines starting from the beginning of the file",
     multimodal_bullets=_IMAGE_PDF_PAGINATION_BULLET,
 )
 
 READ_FILE_VIDEO_TOOL_DESCRIPTION = _READ_FILE_TOOL_DESCRIPTION_TEMPLATE.format(
-    first_line="For text files, by default it reads up to 100 lines starting from the beginning of the file",
+    first_line=f"For text files, by default it reads up to {DEFAULT_READ_LIMIT} lines starting from the beginning of the file",
     multimodal_bullets=(
         f"{_IMAGE_PDF_PAGINATION_BULLET}\n"
-        "- For videos, `offset`/`limit` are interpreted as seconds (default window 100 s; sampled at a fixed rate). Use smaller windows when you need more temporal detail."
+        f"- For videos, `offset`/`limit` are interpreted as seconds (default window {DEFAULT_READ_LIMIT} s; sampled at a fixed rate). Use smaller windows when you need more temporal detail."
     ),
 )
 
 EDIT_FILE_TOOL_DESCRIPTION = """Performs exact string replacements in files.
 
 Usage:
-- You must read the file before editing; this tool errors otherwise.
+- You must read the file before editing.
 - Preserve the exact source indentation from the read output, and never include the read status header in old_string or new_string.
 - Prefer editing an existing file over creating a new one.
 - Only use emojis if the user explicitly requests it."""
@@ -1447,15 +1684,15 @@ _EXECUTE_GLOB_SEARCH_GUIDANCE = "You MUST avoid using shell find for searches. I
 _EXECUTE_GLOB_BAD_EXAMPLE = "\n    - execute(command=\"find . -name '*.py'\")  # Use glob tool instead"
 _EXECUTE_GREP_BAD_EXAMPLE = "\n    - execute(command=\"grep -r 'pattern' .\")  # Use grep tool instead"
 
+# Only shown to the model when the backend implements SandboxBackendProtocol
+# (see `supports_execution`); otherwise `execute` is removed from the tool list.
 _EXECUTE_TOOL_DESCRIPTION_TEMPLATE = """Executes a shell command in an isolated sandbox and returns combined stdout/stderr with the exit code (truncated if very large).
 
 Usage:
 - Quote paths containing spaces (e.g. cd "/path/with spaces").
 - Chain commands with ';' or '&&' (use '&&' when a command depends on the previous); do not use newlines except inside quoted strings.
 - Use absolute paths and avoid `cd` so the working directory stays stable; use the optional timeout to override the default.
-- {search_guidance}Use read_file rather than cat/head/tail.{glob_bad_example}{grep_bad_example}
-
-Only available on backends implementing SandboxBackendProtocol; otherwise it returns an error."""
+- {search_guidance}Use read_file rather than cat/head/tail.{glob_bad_example}{grep_bad_example}"""
 
 EXECUTE_TOOL_DESCRIPTION = _EXECUTE_TOOL_DESCRIPTION_TEMPLATE.format(
     search_guidance=_EXECUTE_SEARCH_GUIDANCE,
@@ -1811,6 +2048,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         grep_max_count: int | None = 1000,
         tools: list[FsToolName] | Literal["all"] | None = None,
         offload_binary_content: bool = False,
+        permissions: list[FilesystemPermission] | None = None,
         _permissions: list[FilesystemPermission] | None = None,
     ) -> None:
         """Initialize the filesystem middleware.
@@ -1844,23 +2082,39 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                 in any list. Backend capability checks for `execute` and
                 `delete` still apply; listing them when the backend does not
                 support them is a no-op.
-            offload_binary_content: Keep binary `read_file` content and inline
-                `HumanMessage` media out of message history.
+            offload_binary_content: Keep inline media in human messages and
+                tool results out of message history.
 
                 Payloads are written to `blobs/` under the artifacts root and
                 state keeps a content-addressed reference; model requests are
-                rehydrated from the backend. `HumanMessage` payloads added
-                since the last model response are replaced at the next model
-                call, so the original input write stays in checkpoint history.
-                Useful with sandbox backends. Has no effect when `blobs/`
-                routes to a `StateBackend`.
-            _permissions: Optional filesystem permission rules enforced directly
-                by this middleware's tool implementations.
-
-                Marked private for now because this is an internal
-                implementation detail and may move to the backend layer in a
-                future change.
+                rehydrated from the backend. Tool results are offloaded as they
+                are returned; inline media in human and tool messages anywhere in
+                the history, including imported conversations, is replaced at the
+                next model call. Media is inline when a block carries `base64` or
+                a base64 `data:` URL. The original input write stays in
+                checkpoint history. Useful with sandbox backends; route `blobs/`
+                to another backend with `CompositeBackend` to keep blobs
+                elsewhere. Has no effect when `blobs/` routes to a `StateBackend`.
+            permissions: Filesystem rules enforced by this middleware's tools.
+                `create_deep_agent` supplies its rules when this list is empty;
+                conflicting non-empty rule lists raise `ValueError`.
+                Interrupt rules require `create_deep_agent(permissions=...)`
+                to configure human-in-the-loop approval.
+            _permissions: Deprecated since `0.7.31`; scheduled for removal in
+                `0.9.0`. Use `permissions` instead; do not pass both.
         """
+        if permissions is not None and _permissions is not None:
+            msg = "Pass only permissions, not both permissions and _permissions."
+            raise ValueError(msg)
+        if _permissions is not None:
+            warn_deprecated(
+                since="0.7.31",
+                removal="0.9.0",
+                name="FilesystemMiddleware(_permissions=...)",
+                alternative="FilesystemMiddleware(permissions=...)",
+                package="deepagents",
+            )
+            permissions = _permissions
         if isinstance(tools, list) and "read_file" not in tools:
             msg = "read_file must be included in tools; it is required by FilesystemMiddleware"
             raise ValueError(msg)
@@ -1883,14 +2137,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
             "type[FilesystemState]",
             _FilesystemBlobPayloadState if _uses_state_backend(self.backend) else _BlobPayloadState,
         )
-        if _permissions and supports_execution(self.backend) and not _all_paths_scoped_to_routes(_permissions, self.backend):
-            msg = (
-                "FilesystemMiddleware does not yet support permissions with backends that "
-                "provide command execution (SandboxBackendProtocol). Tool-level permissions "
-                "for the execute tool are not implemented. Either remove permissions or use "
-                "a backend without execution support."
-            )
-            raise NotImplementedError(msg)
+        self._set_permissions(permissions)
 
         artifacts_root = self.backend.artifacts_root if isinstance(self.backend, CompositeBackend) else "/"
         _root = artifacts_root.rstrip("/")
@@ -1916,7 +2163,6 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
             self._enabled_tools = frozenset(_ALL_FS_TOOL_NAMES)
         else:  # None -- user did not specify, defaults to all tools opted-in
             self._enabled_tools = None
-        self._permissions = list(_permissions or [])
 
         # Shared executor for enforcing GLOB_TIMEOUT on the sync glob tool.
         # Timed-out worker threads keep running until the backend call returns,
@@ -1927,6 +2173,10 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         )
         self._glob_slots = threading.BoundedSemaphore(_SYNC_GLOB_WORKERS)
 
+        self.tools = self._create_tools()
+
+    def _create_tools(self) -> list[BaseTool]:
+        """Bind enabled filesystem tools to this middleware instance."""
         tool_factories: tuple[tuple[str, Callable[[], BaseTool]], ...] = (
             ("ls", self._create_ls_tool),
             ("read_file", self._create_read_file_tool),
@@ -1940,7 +2190,26 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         # Excluded tools are omitted here entirely, not just hidden from the
         # model's schema, so a tool name outside `tools=` never reaches the
         # dispatchable tool node
-        self.tools = [factory() for name, factory in tool_factories if self._enabled_tools is None or name in self._enabled_tools]
+        return [factory() for name, factory in tool_factories if self._enabled_tools is None or name in self._enabled_tools]
+
+    def _with_permissions(self, permissions: list[FilesystemPermission]) -> "FilesystemMiddleware[ContextT, ResponseT]":
+        """Copy the middleware with agent-local rules and bound tools."""
+        configured = copy(self)
+        configured._set_permissions(permissions)
+        configured.tools = configured._create_tools()
+        return configured
+
+    def _set_permissions(self, permissions: list[FilesystemPermission] | None) -> None:
+        """Validate and copy rules against this middleware's backend."""
+        if permissions and supports_execution(self.backend) and not _all_paths_scoped_to_routes(permissions, self.backend):
+            msg = (
+                "FilesystemMiddleware does not yet support permissions with backends that "
+                "provide command execution (SandboxBackendProtocol). Tool-level permissions "
+                "for the execute tool are not implemented. Either remove permissions or use "
+                "a backend without execution support."
+            )
+            raise NotImplementedError(msg)
+        self._permissions = list(permissions or [])
 
     def _create_ls_tool(self) -> BaseTool:
         """Create the ls (list files) tool."""
@@ -1961,9 +2230,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     tool_call_id=runtime.tool_call_id,
                     status="error",
                 )
-            if _check_fs_permission(self._permissions, "read", validated_path) == "deny":
+            if (error := _permission_error(self._permissions, "read", self.backend, validated_path)) is not None:
                 return ToolMessage(
-                    content=f"Error: permission denied for read on {validated_path}",
+                    content=error,
                     name="ls",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -1977,7 +2246,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     status="error",
                 )
             infos = ls_result.entries or []
-            paths = _apply_permissions_to_ls_results(self._permissions, infos)
+            paths = _apply_permissions_to_ls_results(
+                self._permissions, infos, backend=self.backend, scope=_bulk_scope(self._permissions, self.backend, validated_path)
+            )
             return ToolMessage(
                 content=_format_file_paths(paths),
                 tool_call_id=runtime.tool_call_id,
@@ -2000,9 +2271,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     tool_call_id=runtime.tool_call_id,
                     status="error",
                 )
-            if _check_fs_permission(self._permissions, "read", validated_path) == "deny":
+            if (error := _permission_error(self._permissions, "read", self.backend, validated_path)) is not None:
                 return ToolMessage(
-                    content=f"Error: permission denied for read on {validated_path}",
+                    content=error,
                     name="ls",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -2016,7 +2287,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     status="error",
                 )
             infos = ls_result.entries or []
-            paths = _apply_permissions_to_ls_results(self._permissions, infos)
+            paths = _apply_permissions_to_ls_results(
+                self._permissions, infos, backend=self.backend, scope=_bulk_scope(self._permissions, self.backend, validated_path)
+            )
             return ToolMessage(
                 content=_format_file_paths(paths),
                 tool_call_id=runtime.tool_call_id,
@@ -2165,9 +2438,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     tool_call_id=runtime.tool_call_id,
                     status="error",
                 )
-            if _check_fs_permission(self._permissions, "read", validated_path) == "deny":
+            if (error := _permission_error(self._permissions, "read", self.backend, validated_path)) is not None:
                 return ToolMessage(
-                    content=f"Error: permission denied for read on {validated_path}",
+                    content=error,
                     name="read_file",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -2192,9 +2465,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     tool_call_id=runtime.tool_call_id,
                     status="error",
                 )
-            if _check_fs_permission(self._permissions, "read", validated_path) == "deny":
+            if (error := _permission_error(self._permissions, "read", self.backend, validated_path)) is not None:
                 return ToolMessage(
-                    content=f"Error: permission denied for read on {validated_path}",
+                    content=error,
                     name="read_file",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -2232,9 +2505,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     status="error",
                 )
 
-            if _check_fs_permission(self._permissions, "write", validated_path) == "deny":
+            if (error := _permission_error(self._permissions, "write", self.backend, validated_path)) is not None:
                 return ToolMessage(
-                    content=f"Error: permission denied for write on {validated_path}",
+                    content=error,
                     name="write_file",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -2271,9 +2544,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     status="error",
                 )
 
-            if _check_fs_permission(self._permissions, "write", validated_path) == "deny":
+            if (error := _permission_error(self._permissions, "write", self.backend, validated_path)) is not None:
                 return ToolMessage(
-                    content=f"Error: permission denied for write on {validated_path}",
+                    content=error,
                     name="write_file",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -2326,9 +2599,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     status="error",
                 )
 
-            if _check_fs_permission(self._permissions, "write", validated_path) == "deny":
+            if (error := _permission_error(self._permissions, "write", self.backend, validated_path)) is not None:
                 return ToolMessage(
-                    content=f"Error: permission denied for write on {validated_path}",
+                    content=error,
                     name="edit_file",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -2368,9 +2641,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     status="error",
                 )
 
-            if _check_fs_permission(self._permissions, "write", validated_path) == "deny":
+            if (error := _permission_error(self._permissions, "write", self.backend, validated_path)) is not None:
                 return ToolMessage(
-                    content=f"Error: permission denied for write on {validated_path}",
+                    content=error,
                     name="edit_file",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -2420,10 +2693,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                 )
 
             has_descendants = _delete_target_may_have_descendants(resolved_backend, validated_path, permissions_configured=bool(self._permissions))
-            denying_patterns = _find_delete_deny_patterns(self._permissions, validated_path, has_descendants=has_descendants)
-            if denying_patterns:
+            if (error := _delete_permission_error(self._permissions, resolved_backend, validated_path, has_descendants=has_descendants)) is not None:
                 return ToolMessage(
-                    content=f"Error: permission denied for write on {validated_path} (matches deny rule(s): {', '.join(denying_patterns)})",
+                    content=error,
                     name="delete",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -2462,10 +2734,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
             has_descendants = await _adelete_target_may_have_descendants(
                 resolved_backend, validated_path, permissions_configured=bool(self._permissions)
             )
-            denying_patterns = _find_delete_deny_patterns(self._permissions, validated_path, has_descendants=has_descendants)
-            if denying_patterns:
+            if (error := _delete_permission_error(self._permissions, resolved_backend, validated_path, has_descendants=has_descendants)) is not None:
                 return ToolMessage(
-                    content=f"Error: permission denied for write on {validated_path} (matches deny rule(s): {', '.join(denying_patterns)})",
+                    content=error,
                     name="delete",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -2498,7 +2769,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         """Create the glob tool."""
         tool_description = self._custom_tool_descriptions.get("glob") or GLOB_TOOL_DESCRIPTION
 
-        def sync_glob(  # noqa: PLR0911 - early returns for distinct error conditions
+        def sync_glob(  # noqa: C901, PLR0911 - early returns for distinct error conditions
             pattern: str,
             runtime: ToolRuntime[None, FilesystemState],
             path: str | None = None,
@@ -2517,6 +2788,13 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
             if _check_fs_permission(self._permissions, "read", permission_path) == "deny":
                 return ToolMessage(
                     content=f"Error: permission denied for read on {permission_path}{GLOB_PATHLESS_DENIED_HINT if path is None else ''}",
+                    name="glob",
+                    tool_call_id=runtime.tool_call_id,
+                    status="error",
+                )
+            if (error := _resolved_permission_error(self._permissions, "read", self.backend, permission_path)) is not None:
+                return ToolMessage(
+                    content=error,
                     name="glob",
                     tool_call_id=runtime.tool_call_id,
                     status="error",
@@ -2569,6 +2847,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                 )
             try:
                 glob_result = future.result()
+            except GraphBubbleUp:
+                # Interrupts and parent commands are control flow, not a failed search.
+                raise
             except Exception as e:  # noqa: BLE001  # tool boundary: surface backend errors, never let them escape
                 # run_glob's finally already released the slot before the
                 # exception propagated, so do not release again here.
@@ -2586,7 +2867,8 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     status="error",
                 )
             infos = glob_result.matches or []
-            paths = _apply_permissions_to_glob_results(self._permissions, infos)
+            scope = _bulk_scope(self._permissions, self.backend, permission_path, pattern)
+            paths = _apply_permissions_to_glob_results(self._permissions, infos, backend=self.backend, scope=scope)
             return ToolMessage(
                 content=_format_glob_tool_result(
                     paths,
@@ -2598,7 +2880,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                 status="success",
             )
 
-        async def async_glob(
+        async def async_glob(  # noqa: PLR0911 - early returns for distinct error conditions
             pattern: str,
             runtime: ToolRuntime[None, FilesystemState],
             path: str | None = None,
@@ -2621,6 +2903,13 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     tool_call_id=runtime.tool_call_id,
                     status="error",
                 )
+            if (error := _resolved_permission_error(self._permissions, "read", self.backend, permission_path)) is not None:
+                return ToolMessage(
+                    content=error,
+                    name="glob",
+                    tool_call_id=runtime.tool_call_id,
+                    status="error",
+                )
             backend_path = permission_path if path is not None else None
             # Run the backend glob as a task and wait on the deadline separately
             # so a `TimeoutError` raised *inside* the backend (rather than by the
@@ -2639,6 +2928,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                 )
             try:
                 glob_result = task.result()
+            except GraphBubbleUp:
+                # Interrupts and parent commands are control flow, not a failed search.
+                raise
             except Exception as e:  # noqa: BLE001  # tool boundary: surface backend errors, never let them escape
                 return ToolMessage(
                     content=f"Error: glob failed: {e}",
@@ -2654,7 +2946,8 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                     status="error",
                 )
             infos = glob_result.matches or []
-            paths = _apply_permissions_to_glob_results(self._permissions, infos)
+            scope = _bulk_scope(self._permissions, self.backend, permission_path, pattern)
+            paths = _apply_permissions_to_glob_results(self._permissions, infos, backend=self.backend, scope=scope)
             return ToolMessage(
                 content=_format_glob_tool_result(
                     paths,
@@ -2703,9 +2996,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                         tool_call_id=runtime.tool_call_id,
                         status="error",
                     )
-                if _check_fs_permission(self._permissions, "read", path) == "deny":
+                if (error := _permission_error(self._permissions, "read", self.backend, path)) is not None:
                     return ToolMessage(
-                        content=f"Error: permission denied for read on {path}",
+                        content=error,
                         name="grep",
                         tool_call_id=runtime.tool_call_id,
                         status="error",
@@ -2714,7 +3007,8 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
             effective_max_count = max_count if max_count is not None else self._grep_max_count
             grep_result = _grep_backend(resolved_backend, pattern, path, glob, effective_max_count)
             matches = grep_result.matches or []
-            filtered_matches = _filter_grep_matches_by_permission(self._permissions, matches, operation="read")
+            scope = _bulk_scope(self._permissions, self.backend, path or "/")
+            filtered_matches = _filter_grep_matches_by_permission(self._permissions, matches, operation="read", backend=self.backend, scope=scope)
             formatted, status = _format_grep_tool_result(
                 GrepResult(error=grep_result.error, matches=filtered_matches, truncated=grep_result.truncated),
                 output_mode,
@@ -2749,9 +3043,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                         tool_call_id=runtime.tool_call_id,
                         status="error",
                     )
-                if _check_fs_permission(self._permissions, "read", path) == "deny":
+                if (error := _permission_error(self._permissions, "read", self.backend, path)) is not None:
                     return ToolMessage(
-                        content=f"Error: permission denied for read on {path}",
+                        content=error,
                         name="grep",
                         tool_call_id=runtime.tool_call_id,
                         status="error",
@@ -2760,7 +3054,8 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
             effective_max_count = max_count if max_count is not None else self._grep_max_count
             grep_result = await _agrep_backend(resolved_backend, pattern, path, glob, effective_max_count)
             matches = grep_result.matches or []
-            filtered_matches = _filter_grep_matches_by_permission(self._permissions, matches, operation="read")
+            scope = _bulk_scope(self._permissions, self.backend, path or "/")
+            filtered_matches = _filter_grep_matches_by_permission(self._permissions, matches, operation="read", backend=self.backend, scope=scope)
             formatted, status = _format_grep_tool_result(
                 GrepResult(error=grep_result.error, matches=filtered_matches, truncated=grep_result.truncated),
                 output_mode,
@@ -3001,15 +3296,14 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         return "".join(parts)
 
     @staticmethod
-    def _execute_artifact(response: ExecuteResponse) -> ExecuteArtifact:
-        """Build the `ExecuteArtifact` for an execute result.
-
-        See `ExecuteArtifact` for why an unknown exit code is omitted rather
-        than published as `None`.
-        """
-        if response.exit_code is None:
-            return {}
-        return {"exit_code": response.exit_code}
+    def _execute_artifact(response: ExecuteResponse, *, output_file: str | None = None) -> ExecuteArtifact:
+        """Build bounded execution metadata without duplicating command output."""
+        artifact: ExecuteArtifact = {"truncated": response.truncated}
+        if response.exit_code is not None:
+            artifact["exit_code"] = response.exit_code
+        if output_file is not None:
+            artifact["output_file"] = output_file
+        return artifact
 
     def _interpret_capture_output(self, offload: ExecuteOffloadResult, capture_path: str, tool_call_id: str) -> str:
         """Build `ToolMessage` content from an `execute_with_offload` result."""
@@ -3127,7 +3421,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                 content=content,
                 name="execute",
                 tool_call_id=runtime.tool_call_id,
-                artifact=self._execute_artifact(response),
+                artifact=self._execute_artifact(response, output_file=capture[1] if capture is not None and offload.offloaded else None),
                 status="success",
             )
 
@@ -3215,7 +3509,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
                 content=content,
                 name="execute",
                 tool_call_id=runtime.tool_call_id,
-                artifact=self._execute_artifact(response),
+                artifact=self._execute_artifact(response, output_file=capture[1] if capture is not None and offload.offloaded else None),
                 status="success",
             )
 
@@ -3315,7 +3609,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         if self._offload_binary_content:
             cached = request.state.get(_BLOB_PAYLOADS_KEY) or {}
             payloads = dict(cached)
-            offloaded = _offload_human_messages(
+            offloaded = _offload_history_messages(
                 request.state.get("messages", []), _command_messages(state_command), self.backend, self._blobs_prefix, payloads
             )
             request = request.override(messages=_hydrate_messages(request.messages, self.backend, self._blobs_prefix, payloads))
@@ -3370,7 +3664,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         if self._offload_binary_content:
             cached = request.state.get(_BLOB_PAYLOADS_KEY) or {}
             payloads = dict(cached)
-            offloaded = await _aoffload_human_messages(
+            offloaded = await _aoffload_history_messages(
                 request.state.get("messages", []), _command_messages(state_command), self.backend, self._blobs_prefix, payloads
             )
             request = request.override(messages=await _ahydrate_messages(request.messages, self.backend, self._blobs_prefix, payloads))
@@ -3721,7 +4015,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        """Check the size of the tool call result and evict to filesystem if too large.
+        """Provide on-demand media access and evict oversized tool results.
 
         Args:
             request: The tool call request being processed.
@@ -3737,8 +4031,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         """
         if error := _parallel_file_mutation_error(request):
             return error
-        tool_result = handler(request)
-        if self._offload_binary_content and request.tool_call["name"] == "read_file":
+        with _tool_blob_store(self.backend if self._offload_binary_content else None, self._blobs_prefix):
+            tool_result = handler(request)
+        if self._offload_binary_content:
             tool_result = _offload_tool_result(tool_result, self.backend, self._blobs_prefix, {})
 
         if self._tool_token_limit_before_evict is None or request.tool_call["name"] in TOOLS_EXCLUDED_FROM_EVICTION:
@@ -3751,7 +4046,7 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        """(async) Check the size of the tool call result and evict to filesystem if too large.
+        """(async) Provide on-demand media access and evict oversized tool results.
 
         Args:
             request: The tool call request being processed.
@@ -3766,8 +4061,9 @@ class FilesystemMiddleware(AgentMiddleware[FilesystemState, ContextT, ResponseT]
         """
         if error := _parallel_file_mutation_error(request):
             return error
-        tool_result = await handler(request)
-        if self._offload_binary_content and request.tool_call["name"] == "read_file":
+        with _tool_blob_store(self.backend if self._offload_binary_content else None, self._blobs_prefix):
+            tool_result = await handler(request)
+        if self._offload_binary_content:
             tool_result = await _aoffload_tool_result(tool_result, self.backend, self._blobs_prefix, {})
 
         if self._tool_token_limit_before_evict is None or request.tool_call["name"] in TOOLS_EXCLUDED_FROM_EVICTION:

@@ -3,9 +3,12 @@
 import asyncio
 from unittest.mock import patch
 
+import pytest
 from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolMessage
+from langgraph.errors import GraphInterrupt, ParentCommand
 from langgraph.store.memory import InMemoryStore
+from langgraph.types import Command
 
 import deepagents.middleware.filesystem as filesystem_middleware
 from deepagents.backends import StateBackend, StoreBackend
@@ -343,6 +346,16 @@ class TestFilesystemMiddlewareAsync:
 
         assert result.status == "error"
         assert result.content == "Error: glob failed: path traversal not allowed"
+
+    @pytest.mark.parametrize("error", [GraphInterrupt(), ParentCommand(Command())], ids=["interrupt", "parent_command"])
+    async def test_glob_propagates_graph_control_flow_async(self, error: Exception) -> None:
+        """An interrupt or parent command raised in the backend aglob propagates instead of becoming a tool error."""
+        backend, _ = _make_backend()
+        middleware = FilesystemMiddleware(backend=backend)
+        glob_search_tool = next(tool for tool in middleware.tools if tool.name == "glob")
+
+        with patch.object(backend, "aglob", side_effect=error), pytest.raises(type(error)):
+            await glob_search_tool.ainvoke({"pattern": "**/*", "runtime": _runtime()})
 
     async def test_glob_backend_timeouterror_not_misreported_as_glob_timeout_async(self):
         """A `TimeoutError` raised inside the backend aglob must not be reported as a glob-pattern timeout."""
@@ -821,7 +834,7 @@ class TestFilesystemMiddlewareAsync:
         backend, mem_store = _make_backend(files)
         middleware = FilesystemMiddleware(
             backend=backend,
-            _permissions=[FilesystemPermission(operations=["write"], paths=["/**"], mode="deny")],
+            permissions=[FilesystemPermission(operations=["write"], paths=["/**"], mode="deny")],
         )
         delete_tool = next(tool for tool in middleware.tools if tool.name == "delete")
         result = await delete_tool.ainvoke(
@@ -942,7 +955,7 @@ class TestFilesystemMiddlewareAsync:
         assert "Async Hello world\nAsync Line 2" in result.content
         assert "succeeded" in result.content
         assert "exit code 0" in result.content
-        assert result.artifact == {"exit_code": 0}
+        assert result.artifact == {"exit_code": 0, "truncated": False}
 
     async def test_aexecute_tool_output_formatting_with_failure(self):
         """Test async execute tool formats failure output correctly."""
@@ -986,7 +999,7 @@ class TestFilesystemMiddlewareAsync:
         assert "Async Error: command not found" in result.content
         assert "failed" in result.content
         assert "exit code 127" in result.content
-        assert result.artifact == {"exit_code": 127}
+        assert result.artifact == {"exit_code": 127, "truncated": False}
 
     async def test_aexecute_tool_omits_artifact_exit_code_when_unknown(self):
         """Test async execute tool omits `exit_code` when the backend reports none."""
@@ -1019,7 +1032,7 @@ class TestFilesystemMiddlewareAsync:
 
         assert "async output" in result.content
         assert "exit code" not in result.content
-        assert result.artifact == {}
+        assert result.artifact == {"truncated": False}
 
     async def test_aexecute_tool_error_paths_carry_no_artifact(self):
         """Test async execute tool returns no artifact when no command ran."""
@@ -1098,3 +1111,4 @@ class TestFilesystemMiddlewareAsync:
 
         assert "Async Very long output..." in result.content
         assert "truncated" in result.content
+        assert result.artifact == {"exit_code": 0, "truncated": True}

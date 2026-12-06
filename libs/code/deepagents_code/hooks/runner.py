@@ -41,6 +41,8 @@ class HandlerResult:
     output: HookWireOutput | None = None
     diagnostics: tuple[HookDiagnostic, ...] = ()
     plain_output: str | None = None
+    deny_on_error: bool = False
+    """Whether a `PreToolUse` failure from this handler denies the call."""
 
 
 async def run_command_handler(
@@ -173,7 +175,7 @@ async def run_command_handler(
     plain = _decode(stdout).strip()
     try:
         decoded = json.loads(stdout)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except json.JSONDecodeError, UnicodeDecodeError:
         return HandlerResult(
             handler_id=handler.id,
             plain_output=plain,
@@ -340,7 +342,7 @@ def _windows_taskkill_path() -> str | None:
             if length < size:
                 return ntpath.join(buffer.value, "taskkill.exe")
             size = length + 1
-    except (AttributeError, OSError, TypeError, ValueError):
+    except AttributeError, OSError, TypeError, ValueError:
         return None
 
 

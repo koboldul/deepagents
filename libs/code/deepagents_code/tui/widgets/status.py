@@ -364,7 +364,7 @@ def _home_relative(path: str) -> str:
         if candidate.is_relative_to(home):
             relative = candidate.relative_to(home).as_posix()
             return "~" if relative == "." else f"~/{relative}"
-    except (ValueError, RuntimeError):
+    except ValueError, RuntimeError:
         pass
     return path
 
@@ -478,6 +478,27 @@ class MetricsLine(Widget):
     """
 
     segments: reactive[tuple[Content, ...]] = reactive((), layout=True)
+    _cost_hovered: reactive[bool] = reactive(False)
+
+    async def on_click(self, event: events.Click) -> None:
+        """Open the breakdown only for a left-click on the cost span."""
+        if event.button != _LEFT_BUTTON or not event.style.meta.get(
+            "status-cost-target"
+        ):
+            return
+        event.stop()
+        if event.chain == _SINGLE_CLICK_CHAIN:
+            await self.run_action("app.open_cost_breakdown")
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        """Indicate that the cost span is clickable."""
+        self._cost_hovered = bool(event.style.meta.get("status-cost-target"))
+        self.styles.pointer = "pointer" if self._cost_hovered else "default"
+
+    def on_leave(self) -> None:
+        """Clear the cost hover indication."""
+        self._cost_hovered = False
+        self.styles.pointer = "default"
 
     def _separator(self) -> Content:  # noqa: PLR6301 — reads the active glyph set
         """Return the styled separator drawn between two segments."""
@@ -489,7 +510,17 @@ class MetricsLine(Widget):
         Returns:
             Joined metric segments.
         """
-        return self._separator().join(self.segments[:count])
+        return self._separator().join(
+            segment.stylize(Style(underline=True))
+            if self._cost_hovered
+            and any(
+                isinstance(span.style, Style)
+                and span.style.meta.get("status-cost-target")
+                for span in segment.spans
+            )
+            else segment
+            for segment in self.segments[:count]
+        )
 
     def get_content_width(self, container: Size, viewport: Size) -> int:  # noqa: ARG002
         """Return the intrinsic width of the full chain so `width: auto` works.
@@ -687,12 +718,15 @@ class StatusBar(Vertical):
         self._spinner = Spinner()
         self._spinner_timer: Timer | None = None
         self._busy_message = ""
+        self._mcp_settled = 0
+        self._mcp_total = 0
         self.context_limit: int | None = None
         self.cache_input_tokens = 0
         self.cache_read_tokens = 0
         self.cache_write_tokens = 0
         self.cache_written_at: datetime | None = None
         self.cache_expires_at: datetime | None = None
+        self.cache_window_seconds: int | None = None
         self.cache_retention_confidence: CacheConfidence = "expired"
         self._cache_timer: Timer | None = None
         self._status_by_source: dict[StatusMessageSource, str] = {
@@ -855,7 +889,19 @@ class StatusBar(Vertical):
         Returns:
             `True` when a connection state or a busy message is active.
         """
-        return bool(self.connection_state) or bool(self._busy_message)
+        return (
+            bool(self.connection_state)
+            or bool(self._busy_message)
+            or self._mcp_pending()
+        )
+
+    def _mcp_pending(self) -> bool:
+        """Whether MCP servers are still connecting in the background.
+
+        Returns:
+            `True` while some of the reported servers have not settled.
+        """
+        return 0 <= self._mcp_settled < self._mcp_total
 
     def _sync_spinner(self) -> None:
         """Start or stop the shared spinner to match connection/busy state."""
@@ -903,6 +949,11 @@ class StatusBar(Vertical):
             parts.append(f"{self._spinner.current_frame()} Resuming")
         elif self.connection_state == "connecting":
             parts.append(f"{self._spinner.current_frame()} Connecting")
+        if not self.connection_state and self._mcp_pending():
+            parts.append(
+                f"{self._spinner.current_frame()} MCP "
+                f"{self._mcp_settled}/{self._mcp_total}"
+            )
         if self.queued_count > 0:
             label = "message" if self.queued_count == 1 else "messages"
             parts.append(f"{self.queued_count} {label} queued")
@@ -956,6 +1007,18 @@ class StatusBar(Vertical):
             msg = f"Unknown connection state: {state!r}"
             raise ValueError(msg)
         self.connection_state = state
+
+    def set_mcp_progress(self, settled: int, total: int) -> None:
+        """Show how many MCP servers have finished connecting.
+
+        Args:
+            settled: Servers whose discovery has finished.
+            total: Servers being discovered; `0` hides the indicator.
+        """
+        self._mcp_total = max(total, 0)
+        self._mcp_settled = min(max(settled, 0), self._mcp_total)
+        self._sync_spinner()
+        self._render_connection()
 
     def set_queued(self, count: int) -> None:
         """Set the number of messages waiting in the queue.
@@ -1028,6 +1091,9 @@ class StatusBar(Vertical):
     """
     _has_token_count: bool = False
     """Whether the status bar has displayed a real token count this session."""
+
+    _cost_partial: bool = False
+    """Whether the displayed cost omits usage that could not be priced."""
 
     _tokens_pending: bool = False
     """Whether the accurate token count for the current turn is still pending.
@@ -1161,8 +1227,8 @@ class StatusBar(Vertical):
         )
         minutes, seconds = divmod(remaining, 60)
         countdown = (
-            "uncertain"
-            if remaining == 0 and self.cache_retention_confidence == "may_be_cold"
+            "expired"
+            if datetime.now(UTC) >= self.cache_expires_at
             else f"{minutes}:{seconds:02d}"
         )
         return f"{written} / {countdown}" if written else countdown
@@ -1190,6 +1256,22 @@ class StatusBar(Vertical):
         """
         return format_cost(self.cost_usd)
 
+    def _cost_segment(self) -> Content:
+        """Build the clickable cost span, flagged when the total is partial.
+
+        Returns:
+            Styled cost content that opens the breakdown when clicked.
+        """
+        cost = self._cost_text()
+        if not cost:
+            return Content("")
+        segment = Content(cost)
+        if self._cost_partial:
+            warning = theme.get_theme_colors(self).warning
+            marker = Content(f" {get_glyphs().warning}").stylize(warning)
+            segment += marker
+        return segment.stylize(Style.from_meta({"status-cost-target": True}))
+
     def _render_tokens(self, count: int, *, approximate: bool = False) -> None:
         """Render cache left and context/cost right on the metrics line."""
         try:
@@ -1198,16 +1280,20 @@ class StatusBar(Vertical):
         except NoMatches:
             return
 
-        cost = self._cost_text()
         context_segments = tuple(
             segment
             for segment in (
                 self._context_segment(count, approximate=approximate),
-                Content(cost) if cost else Content(""),
+                self._cost_segment(),
             )
             if segment.plain
         )
         cache = self._cache_segment()
+        if (
+            self.cache_expires_at is not None
+            and datetime.now(UTC) >= self.cache_expires_at
+        ):
+            cache = cache.stylize(theme.get_theme_colors(self).error)
         cache_display.segments = (cache,) if cache.plain else ()
         context_display.segments = context_segments
 
@@ -1291,6 +1377,7 @@ class StatusBar(Vertical):
         self._stop_cache_timer()
         self.cache_written_at = written_at
         self.cache_retention_confidence = retention_confidence
+        self.cache_window_seconds = ttl_seconds
         retention_at = retention_at or written_at
         self.cache_expires_at = (
             datetime.fromtimestamp(retention_at.timestamp() + ttl_seconds, UTC)
@@ -1305,12 +1392,16 @@ class StatusBar(Vertical):
             self._cache_timer = self.set_interval(1.0, self._tick_cache_timer)
         self._refresh_metrics()
 
-    def set_cost(self, cost_usd: float) -> None:
+    def set_cost(self, cost_usd: float, *, partial: bool = False) -> None:
         """Set the cumulative thread cost shown beside context tokens.
 
         Args:
             cost_usd: Cumulative estimated cost in US dollars.
+            partial: Whether the total omits usage that could not be priced.
+                The footer then shows a warning marker, so a sub-cent or zero
+                total is not read as the full thread cost.
         """
+        self._cost_partial = partial
         if self.cost_usd == cost_usd:
             self._refresh_metrics()
         else:

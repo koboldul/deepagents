@@ -1,121 +1,105 @@
 ---
-type: task routing guide
-title: Repository Quickstart and Change Routing
-description: Task-oriented map for locating the independently released Deep Agents packages, their current Code and Talon versions, and the focused architecture, operations, integration, workflow, concept, and test references. Start with the owner of observable behavior and validate its narrowest boundary.
-tags: [deepagents, navigation, development, testing, releases]
+type: maintainer routing guide
+title: Repository Quickstart
+description: Route a Deep Agents monorepo change to the package that owns it, its focused validation, and the correct compatibility, lockfile, and release handoff for SDK 0.7.45.
+tags: [deepagents, maintenance, skills, dependencies, lockfiles, releases, testing]
+verified:
+  - by: openwiki/0.4.2
+    at: 2026-12-06T08:03:37.745Z
 sources:
-  - id: openwiki-source-37e02a57730563a4b4de1690
-    resource: repo://.github/LAYOUT.md
+  - id: openwiki-source-9a1c436646ef8c4f6dde787a
+    resource: repo://.github/RELEASING.md
+  - id: openwiki-source-9d81aa681a56a98960013750
+    resource: repo://.github/scripts/checks/check_lockfiles_pre_commit.py
+  - id: openwiki-source-3cf9b023d0ac578794148a01
+    resource: repo://.github/scripts/checks/refresh_lockfiles.py
+  - id: openwiki-source-fa3e3af42f9e8d6ed58a473e
+    resource: repo://.github/workflows/check_lockfiles.yml
   - id: openwiki-source-5e59f90a38f5bdf9ed76984b
     resource: repo://.release-please-manifest.json
   - id: openwiki-source-8037e2358a2c4f9b2c722a11
     resource: repo://AGENTS.md
-  - id: openwiki-source-bb78950c8b36b7b9f6746e96
-    resource: repo://libs/acp/pyproject.toml
-  - id: openwiki-source-8134f31fb22085cb0e6b4054
-    resource: repo://libs/acp/README.md
-  - id: openwiki-source-6c2e9cfaa20096e021221d47
-    resource: repo://libs/code/CHANGELOG.md
   - id: openwiki-source-7ba50bd13eb62341a2061ef9
     resource: repo://libs/code/pyproject.toml
-  - id: openwiki-source-1d73b3e2b56b5f0d27273379
-    resource: repo://libs/code/README.md
+  - id: openwiki-source-66cf9d0832d3cb55bec2b5ed
+    resource: repo://libs/deepagents/deepagents/middleware/skills.py
+  - id: openwiki-source-0f308f1610986e2f3ed6d53c
+    resource: repo://libs/deepagents/Makefile
   - id: openwiki-source-478a579b56d29c6928ec2320
     resource: repo://libs/deepagents/pyproject.toml
+  - id: openwiki-source-af7d596fe143aa3ae75423b0
+    resource: repo://libs/deepagents/tests/unit_tests/middleware/test_skills_middleware.py
   - id: openwiki-source-fb60ee46c55b974b8341651c
     resource: repo://libs/DEVELOPMENT.md
-  - id: openwiki-source-8565b7f246ed6e34051d8dfe
-    resource: repo://libs/evals/README.md
-  - id: openwiki-source-667fd72e0b93552f91d3888d
-    resource: repo://libs/partners/AGENTS.md
-  - id: openwiki-source-7da6afe7fe64c6589cf1fed0
-    resource: repo://libs/README.md
-  - id: openwiki-source-e2a176528c4d510dcc417820
-    resource: repo://libs/talon/CHANGELOG.md
-  - id: openwiki-source-686a5e2ba1fe4ce0f98b9bf2
-    resource: repo://libs/talon/pyproject.toml
-  - id: openwiki-source-fdd0c2c3830b8e9a88502a57
-    resource: repo://libs/talon/README.md
+  - id: openwiki-source-f2bb883b9cbec377de535c00
+    resource: repo://libs/evals/pyproject.toml
   - id: openwiki-source-23775c3de52f3ab95a13cb8b
     resource: repo://README.md
-generated: { by: "openwiki/0.4.2", at: "2026-10-02T08:06:05.669Z" }
-verified:
-  - by: openwiki/0.4.2
-    at: 2026-10-02T08:06:05.669Z
+generated: { by: "openwiki/0.4.2", at: "2026-12-06T08:03:37.745Z" }
 ---
 
-# Repository Quickstart and Change Routing
+# Repository Quickstart
 
-This is a monorepo of independently versioned packages under `libs/`, not one root Python project. Start with the package that owns the behavior a user observes, then read its README, `pyproject.toml`, `Makefile`, source, and nearby tests. Shared agent-harness behavior belongs in the SDK; terminal-product behavior in dcode; editor-protocol translation in ACP; and local channels, schedules, and host policy in Talon.
-
-## Start with the owning domain
-
-| If the task changes… | Owner and responsibility | Go to |
-| --- | --- | --- |
-| Agent construction, middleware, backends, filesystem tools, memory, skills, subagents, or approvals | **`libs/deepagents`** — the model-agnostic, LangGraph-based SDK harness. It provides bundled subagents, pluggable filesystem backends, context management, persistent memory, human intervention, skills, and tools/MCP support. | [Architecture overview](./architecture/overview.md) · [Build or modify an agent](./workflows/build-a-deep-agent.md) · [Source map](./architecture/source-map.md) |
-| Terminal CLI/TUI, coding-agent configuration, sessions, MCP, sandbox selection, cost, or tool-approval UX | **`libs/code`** — `deepagents-code` / `dcode`, the pre-built terminal coding agent layered on the SDK, with an interactive TUI, conversation resume, remote sandboxes, persistent memory, skills, headless mode, and tool-call approvals. | [dcode client and agent server](./architecture/code-agent.md) · [Run a dcode session](./workflows/run-dcode-session.md) · [Cost, session, and context operations](./operations/cost-and-sessions.md) |
-| Editor session events, ACP modes, cancellation, session loading, or model switching | **`libs/acp`** — the ACP adapter between a Python Deep Agent and an ACP-capable editor; it can also expose dcode as a stdio ACP server. | [ACP integration](./integrations/acp.md) · [Source map](./architecture/source-map.md) |
-| Local host startup, channels, pairing, turns, interruption, background delivery, cron, history, MCP configuration, or sandbox lifecycle | **`libs/talon`** — an experimental local host whose single event loop owns channel adapters, cron schedulers, and the agent runtime. | [Talon runtime behavior](./architecture/runtime-behavior.md) · [Talon runtime integration](./integrations/talon.md) |
-| Talon checkpoint/history records or durable scheduled work | **`libs/talon`** — persistence and scheduler lifecycle are host-owned rather than dcode-client state. | [State, checkpoints, and persistent records](./concepts/state-persistence.md) · [Talon scheduling and cron records](./concepts/talon-scheduling.md) |
-| Talon sender admission, pairing, Slack thread context, or revocation | **`libs/talon`** — channel admission is host policy, not a model prompt. | [Talon channel admission and conversation identity](./concepts/talon-channel-admission.md) · [Talon runtime integration](./integrations/talon.md) |
-| Provider-specific sandbox or execution integration | **`libs/partners/*`** — independently released integrations for Daytona, Modal, Runloop, Vercel, and QuickJS. | [Sandbox provider integrations](./integrations/sandbox-partners.md) |
-| Model trajectory, tool-use quality, or benchmark score | **`libs/evals`** — real-LLM evaluation captures tool calls, file mutations, and final responses, scores correctness and efficiency, and includes Harbor-backed benchmarks. | [Run evaluations](./workflows/run-evals.md) |
-| CI workflows, labels, issue forms, release automation, or workflow helper scripts | **`.github/`** — repository automation and release wiring. | [Development, packaging, and releases](./operations/development.md) |
-
-When the public owner is clear but the entrypoint or first regression seam is not, use the [System Source Map](./architecture/source-map.md).
-
-## Validate at the narrowest boundary
-
-| Change class | Validate first | Escalate only when needed |
-| --- | --- | --- |
-| SDK graph, middleware, backend, or filesystem behavior | A deterministic SDK test at the middleware, backend, tool, or compiled-agent boundary. | Use the fake-model end-to-end suite when behavior crosses the compiled graph. |
-| dcode CLI, configuration, persistence, TUI, approvals, MCP, or sandbox routing | A Code package test for the command, server, configuration, persistence, prompt, or rendered UI contract. | Add a real-provider test only for the external integration contract. |
-| ACP protocol behavior | ACP fake-client or session tests, because the output contract is the ACP session stream. | Run an editor-facing smoke test when changing process or stdio integration. |
-| Talon checkpoint, channel, pairing, host, history, scheduler, OAuth/MCP, or sandbox behavior | A Talon test with fake channels, runners, clocks, temporary durable stores, or a fake driver. | Use a live channel/provider test only when its external contract changed. |
-| Sandbox partner behavior | The owning partner-package test plus the consuming factory or configuration-wiring test. | Run provider integration coverage only when credentials and the external service are intentionally in scope. |
-| Model quality or benchmark behavior | A focused real-LLM evaluation that captures trajectory and score. | Keep deterministic owner-boundary regression coverage alongside the eval. |
-| CI, labels, releases, or scripts | The affected workflow/helper contract test and package or lock check. | Run the applicable workflow only after its local contract is covered. |
-
-Network-free, deterministic tests belong in `tests/unit_tests/`; reserve `tests/integration_tests/` for networked integration contracts. Test observable behavior rather than private call order, and treat an unaccepted pytest warning as a failure. The [Testing Guide](./testing/testing-guide.md) identifies focused Talon checkpoint, cron concurrency, Slack/pairing, dcode prompt, and Textual seams.
-
-## Package-local development
-
-Use `uv` for interpreters, environments, and dependencies; do not substitute `pip`, Poetry, or Conda. Each package's `Makefile` is the command authority, and `uv` provisions the required interpreter, so there is no global Python version to pin. The target package's `requires-python` is authoritative: Deep Agents and ACP support `>=3.11`, while Code and Talon require `>=3.12`.
+This is a monorepo of independently versioned packages, not a root Python project. Start in the package that owns the behavior: its `pyproject.toml` is its published contract, its `Makefile` is its command authority, and its nearest behavioral test is the first validation target. For topology, see [Repository Architecture Overview](./architecture/overview.md); for the complete operational procedure, see [Development and Release Operations](./operations/development.md).
 
 ```bash
 cd libs/deepagents
 uv sync --all-groups
-make help
-make test TEST_FILE=tests/unit_tests/test_specific.py
+make test
 make lint
 ```
 
-Run equivalent commands from the changed package. Use `uv run ...` for a one-off direct command. From `libs/`, use fan-out targets such as `make lint` or `make lock-check` only for cross-package work. Package-local sibling dependencies are editable, so validate a shared-interface change in its consumers too. For commands, locks, compatibility ranges, and release mechanics, read [Development, Packaging, and Releases](./operations/development.md).
+Use `uv` for interpreters, environments, and dependency resolution. It provisions the package's required interpreter, so do not install or pin one repository-wide. Run `make help` in the owning package before selecting a target.
 
-## Current release routing
+## Route the change
 
-| Distribution | Current version | Use this when… |
-| --- | --- | --- |
-| `deepagents-code` / `dcode` | `0.1.80` | A terminal product change needs its manifest, changelog, SDK pin, lockfile, and package-local validation checked together. |
-| `deepagents-talon` | `0.0.9` | A host, channel, checkpoint, pairing, cron, MCP, or sandbox change needs its manifest, changelog, configuration, and focused lifecycle coverage checked together. |
+| Change concerns… | Start here | Read next | First validation |
+| --- | --- | --- | --- |
+| SDK graph assembly, middleware, backends, filesystem tools, permissions, subagents, or skills | `libs/deepagents/` | [Architecture overview](./architecture/overview.md) | Focused `tests/unit_tests/` file, then `make lint` |
+| **Skills source, metadata, labels, precedence, reload, or prompt injection** | `libs/deepagents/deepagents/middleware/skills.py` | [Subagents and Skills](./concepts/subagents-skills.md) for runtime and authority semantics | `make test TEST_FILE=tests/unit_tests/middleware/test_skills_middleware.py` |
+| dcode CLI/TUI, workspace policy, approvals, MCP, sessions, models, or costs | `libs/code/` | [Build a Deep Agent](./workflows/build-a-deep-agent.md) | Package-focused test, then `make lint` |
+| ACP graph-to-protocol translation or dcode ACP mode | `libs/acp/`; inspect dcode if it launches ACP | [Architecture overview](./architecture/overview.md) | Owning package's focused test and lint target |
+| Talon channels, host lifecycle, schedules, detached work, history, or media | `libs/talon/` | [Architecture overview](./architecture/overview.md) | Owning package's focused test and lint target |
+| Harbor definitions, behavioral evaluation, reports, replay, or LangSmith tracing | `libs/evals/` | [Testing Guide](./testing/testing-guide.md) | Socket-restricted focused unit test before a credentialed run |
+| Provider or sandbox integration | `libs/partners/<provider>/` | [Architecture overview](./architecture/overview.md) | `make help`, then the owner's focused target |
+| Dependency ranges, Python support, extras, local sources, locks, or release metadata | Changed `pyproject.toml`, then reverse local-source consumers | [Development and Release Operations](./operations/development.md) | Refresh the lock closure, check locks, and test a direct consumer |
 
-The release manifest independently tracks Deep Agents, ACP, Code, Talon, and the Daytona, Modal, Runloop, Vercel, and QuickJS partner packages. A package manifest declares its distribution name, runtime range, dependencies, extras, and entrypoints; regenerate the owning lock through its package workflow rather than editing it by hand.
+The normal convention is deterministic, network-free tests in `tests/unit_tests/` and networked contracts in `tests/integration_tests/`; unaccepted pytest warnings fail the suite. Follow the owner's actual layout and Makefile. In particular, the SDK `make test` disables network sockets, and tests mirror source layout, so the skills middleware belongs with `tests/unit_tests/middleware/test_skills_middleware.py`.
 
-A new partner package needs more than its own environment, manifest, Makefile, and tests: wire its issue forms, dependency automation, labels, CI/change detection, release management, and applicable integration and secret matrices. Repository automation is organized under `.github/` into workflows, composite actions, scripts, issue templates, and release/labeling documentation. Its labeling workflows apply package, integration, priority, and PR metadata labels; helper-script tests mirror their production domain layout.
+## Skills change handoff
 
-## Operational boundaries
+`SkillsMiddleware` is the owner for backend-loaded skills and progressive prompt disclosure. A source can be a skills registry or one skill directory. Sources load in order and a later skill with the same name replaces an earlier one; loaded metadata is cached per thread until `skills_metadata` is reset to `None`.
 
-- **dcode trust boundary:** dcode trusts the directory from which it runs by default. Approval prompts gate model-requested tool calls, but project artifacts can be read before approval. Use a remote sandbox for an untrusted repository.
-- **Talon trust boundary:** Talon is alpha software, not a production or multi-tenant security boundary. Channel access is effectively access to the operator's agent, credentials, MCP tools, and host resources. Start with the [Talon integration guide](./integrations/talon.md) before changing access, credentials, MCP, or sandbox behavior.
-- **Talon execution choice:** host shell and file tools run locally unless `DEEPAGENTS_TALON_SANDBOX` selects a sandbox. A sandbox startup failure exits rather than silently falling back to host execution; MCP tools and channel media remain host-resident.
-- **Durable state:** checkpoint, archive, conversation, and cron changes cross persistence and lifecycle boundaries. Start with [State, Checkpoints, and Persistent Records](./concepts/state-persistence.md) or [Talon Scheduling and Cron Records](./concepts/talon-scheduling.md), then use fixed-clock and temporary-store tests.
+Use a bare source path when its display name is unambiguous; use a `(path, label)` pair when two sources need distinct names. Bare paths derive a label from their leaf, except `built_in_skills` becomes "Built-in" and a `skills` leaf derives its label from its parent. The focused test file covers single-skill and registry discovery, source labels, precedence, parsing failures, prompt rendering, and reload behavior. Keep changes to tool disclosure and authority semantics aligned with [Subagents and Skills](./concepts/subagents-skills.md): exposing instructions or a tool schema does not itself grant filesystem access, approval, credentials, or authority.
 
-## Continue by question
+## Compatibility and manifest handoff
 
-- **Where is the public entrypoint, state owner, or source/test seam?** [System Source Map](./architecture/source-map.md)
-- **How do the SDK, dcode, ACP, and Talon relate at runtime?** [System Architecture Overview](./architecture/overview.md)
-- **How do I build or change an agent safely?** [Build and Modify a Deep Agent](./workflows/build-a-deep-agent.md)
-- **How do I run a dcode session?** [Run a dcode Session](./workflows/run-dcode-session.md)
-- **How do I configure and operate the local host?** [Talon Runtime Integration](./integrations/talon.md)
-- **How do I test the changed behavior?** [Testing Guide](./testing/testing-guide.md)
-- **How do packaging, locks, and releases work?** [Development, Packaging, and Releases](./operations/development.md)
+`deepagents` is the reusable SDK. The current published SDK version is `0.7.45`, supports Python `>=3.11,<4.0`, and exposes `create_deep_agent` as the application construction entry point. `deepagents-code` remains version `0.2.16`, requires Python `>=3.14,<3.15`, and publishes the exact dependency `deepagents==0.7.44`. A local editable sibling source can make newer SDK source visible in a checkout; it does not change the wheel dependency received by users. If dcode needs new SDK behavior, bump its exact SDK pin in the same feature PR.
+
+Keep three layers separate:
+
+1. **Published metadata:** `[project]` requirements, extras, and `requires-python` are the downstream compatibility contract.
+2. **Checkout wiring:** `[tool.uv.sources]` maps sibling paths for local development only.
+3. **Generated resolution:** each `uv.lock` records concrete development and CI resolution; regenerate with `uv`, never by hand.
+
+After a manifest edit, refresh the changed package **and every transitive reverse consumer** that references it through a local `uv` path source:
+
+```bash
+python .github/scripts/checks/refresh_lockfiles.py libs/deepagents/pyproject.toml
+python .github/scripts/checks/check_lockfiles_pre_commit.py
+```
+
+The refresh helper computes that closure and runs `uv lock` with Python 3.14 for ACP, dcode, evals, and Talon, and Python 3.12 for other packages. By contrast, the checker with path arguments examines only directly named package owners; without arguments—the CI route—it checks every discovered package and prints a repair command if a lock is stale. See [Development and Release Operations](./operations/development.md) for the current consumer graph and generated-lock procedure.
+
+## Release handoff
+
+Release-please tracks separate release baselines for Deep Agents `0.7.45`, ACP `0.1.0`, dcode `0.2.16`, Talon `0.1.2`, Daytona `0.0.9`, Modal `0.0.8`, Runloop `0.0.7`, Vercel `0.0.2`, and QuickJS `0.4.0`. The manifest is automation-owned; do not edit an existing baseline manually.
+
+On `main`, release-please creates or refreshes a distinct draft release PR for each managed component from conventional commits. Wait for its lockfile refresh, review the generated changelog and release notes, and merge only after required checks pass; merging triggers publishing and the GitHub release. Use [Development and Release Operations](./operations/development.md) for the runbook and `.github/RELEASING.md` for release gates.
+
+## Before submitting
+
+1. Inspect the owner package's manifest, Makefile, source, and nearest behavioral test.
+2. Run `uv sync --all-groups`, make the smallest owner-boundary change, then run the focused test and `make lint`.
+3. For metadata changes, assess published requirements separately from `uv` sources, refresh the reverse-consumer lock closure, and test an immediate consumer.
+4. Use the linked concept, architecture, operations, and testing pages for system semantics and full validation detail rather than widening a patch by guesswork.

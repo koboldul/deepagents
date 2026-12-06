@@ -1,12 +1,11 @@
 """Unit tests for LocalShellBackend per-command timeout features."""
 
-import subprocess
 import sys
 from unittest.mock import patch
 
 import pytest
 
-from deepagents.backends.local_shell import DEFAULT_EXECUTE_TIMEOUT, LocalShellBackend
+from deepagents.backends.local_shell import DEFAULT_EXECUTE_TIMEOUT, LocalShellBackend, _CommandTimeout
 
 
 class TestDefaultTimeoutConstant:
@@ -84,7 +83,7 @@ class TestTimeoutErrorMessage:
         backend = LocalShellBackend(timeout=1, inherit_env=True)
         with patch(
             "deepagents.backends.local_shell._run_shell_command",
-            side_effect=subprocess.TimeoutExpired("cmd", 1),
+            side_effect=_CommandTimeout("cmd", 1),
         ):
             result = backend.execute("sleep 10")
             assert "timed out" in result.output.lower()
@@ -96,7 +95,7 @@ class TestTimeoutErrorMessage:
         backend = LocalShellBackend(timeout=60, inherit_env=True)
         with patch(
             "deepagents.backends.local_shell._run_shell_command",
-            side_effect=subprocess.TimeoutExpired("cmd", 5),
+            side_effect=_CommandTimeout("cmd", 5),
         ):
             result = backend.execute("sleep 10", timeout=5)
             assert "5" in result.output

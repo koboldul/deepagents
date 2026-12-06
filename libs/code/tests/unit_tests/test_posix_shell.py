@@ -19,7 +19,7 @@ def _process_state(pid: int) -> str | None:
         return (
             (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8").split()[2]
         )
-    except (IndexError, OSError):
+    except IndexError, OSError:
         return None
 
 

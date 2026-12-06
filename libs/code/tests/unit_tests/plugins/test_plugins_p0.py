@@ -19,6 +19,7 @@ from deepagents_code.plugins import (
     add_marketplace_source,
     discover_plugins,
     install_plugin,
+    remove_marketplace,
     set_installed_plugin_enabled,
 )
 from deepagents_code.plugins.adapters.mcp import (
@@ -268,6 +269,7 @@ async def test_plugin_manager_confirms_marketplace_removal(
     monkeypatch.setattr(
         "deepagents_code.model_config.DEFAULT_CONFIG_DIR", tmp_path / "config"
     )
+    assert remove_marketplace("langchain-plugins")
     marketplace_root = tmp_path / "marketplace"
     _make_marketplace(marketplace_root)
     add_local_marketplace(marketplace_root)
@@ -359,6 +361,7 @@ async def test_plugin_manager_opens_add_marketplace_input(
     monkeypatch.setattr(
         "deepagents_code.model_config.DEFAULT_CONFIG_DIR", tmp_path / "config"
     )
+    assert remove_marketplace("langchain-plugins")
 
     app = DeepAgentsApp()
     async with app.run_test() as pilot:
@@ -450,6 +453,7 @@ async def test_plugin_manager_add_marketplace_runs_in_background(
     monkeypatch.setattr(
         "deepagents_code.model_config.DEFAULT_CONFIG_DIR", tmp_path / "config"
     )
+    assert remove_marketplace("langchain-plugins")
     started = threading.Event()
     release = threading.Event()
     calls = 0
@@ -513,6 +517,7 @@ async def test_plugin_manager_add_marketplace_success_refreshes_state(
     monkeypatch.setattr(
         "deepagents_code.model_config.DEFAULT_CONFIG_DIR", tmp_path / "config"
     )
+    assert remove_marketplace("langchain-plugins")
     marketplace_root = tmp_path / "marketplace"
     _make_marketplace(marketplace_root)
     marketplace = load_marketplace(marketplace_root)
@@ -564,6 +569,7 @@ async def test_plugin_manager_add_marketplace_recovers_from_unexpected_error(
     monkeypatch.setattr(
         "deepagents_code.model_config.DEFAULT_CONFIG_DIR", tmp_path / "config"
     )
+    assert remove_marketplace("langchain-plugins")
 
     def add_marketplace(source: str) -> PluginMarketplace:
         assert source == "owner/repo"
@@ -946,7 +952,7 @@ def test_manager_preview_does_not_create_plugin_data_dir(
     assert not data_dir.exists()
 
 
-def test_manager_state_marks_installed_plugin_with_missing_cache_as_error(
+def test_manager_state_marks_installed_plugin_with_missing_cache_as_needs_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
@@ -968,8 +974,10 @@ def test_manager_state_marks_installed_plugin_with_missing_cache_as_error(
     state = _load_manager_state(loaded_plugin_ids=frozenset())
     row = next(r for r in state.installed_plugins if r.plugin_id == plugin_id)
 
-    assert row.load_state == "error"
-    assert row.load_error is not None
-    assert "re-run install" in row.load_error
-    # The actionable reason also reaches the Errors tab, not just the row.
-    assert any("re-run install" in err for err in state.errors)
+    assert row.load_state == "needs_repair"
+    assert row.load_error is None
+    # The actionable reason also reaches the Errors tab, without the cache path.
+    repair_errors = [err for err in state.errors if plugin_id in err]
+    assert repair_errors == [
+        f"{plugin_id}: installed files are missing; reinstall or disable it."
+    ]

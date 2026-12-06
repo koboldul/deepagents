@@ -240,6 +240,38 @@ class TestPlanManifest:
 
         assert scope.requirements == ()
 
+    def test_published_local_sources_are_raised_up_to_the_local_version(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A path source only applies locally; PyPI users get the declared floor.
+
+        The floor stops at the local checkout's version, so `uv lock` can still
+        resolve the path source when PyPI is ahead of this branch.
+        """
+        monkeypatch.setattr(raise_langchain_minimums, "REPO_ROOT", tmp_path)
+        (tmp_path / "vercel").mkdir()
+        (tmp_path / "vercel" / "pyproject.toml").write_text(
+            '[project]\nname = "langchain-vercel-sandbox"\nversion = "0.0.2"\n',
+            encoding="utf-8",
+        )
+        scope = self._scope(
+            tmp_path,
+            '[project]\nname = "x"\n'
+            "[project.optional-dependencies]\n"
+            'vercel = ["langchain-vercel-sandbox>=0.0.1"]\n'
+            "\n"
+            "[tool.uv.sources]\n"
+            'langchain-vercel-sandbox = { path = "vercel", editable = true }\n',
+        )
+
+        plan = _plan_manifest(
+            scope, {"langchain-vercel-sandbox": _versions("0.0.1", "0.0.2", "0.0.3")}
+        )
+
+        assert [edit.new_requirement for edit in plan.edits] == [
+            "langchain-vercel-sandbox>=0.0.2"
+        ]
+
     def test_exact_pins_are_left_alone(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -382,22 +414,108 @@ class TestInScope:
 
 
 class TestEditsMarkdown:
-    def test_renders_one_table_row_per_edit(self) -> None:
+    @pytest.mark.parametrize(
+        ("old", "new", "minimum"),
+        [
+            (">=0.1.0,<1.0", ">=0.4.0,<1.0", "`>=0.1.0` → `>=0.4.0`"),
+            ("~=0.1.0", "~=0.1.9", "`~=0.1.0` → `~=0.1.9`"),
+            ("~=0.1,>=0.2", "~=0.1,>=0.4", "`>=0.2` → `>=0.4`"),
+        ],
+    )
+    def test_renders_only_the_changed_floor(
+        self, old: str, new: str, minimum: str
+    ) -> None:
         edit = raise_langchain_minimums.RequirementEdit(
             manifest_path="libs/code/pyproject.toml",
             dependency_name="langsmith",
-            old_requirement="langsmith>=0.1.0",
-            new_requirement="langsmith>=0.4.0",
+            old_requirement=f"langsmith{old}",
+            new_requirement=f"langsmith{new}",
         )
 
-        assert edits_markdown([edit], heading="Raised 1 minimum(s):") == (
-            "Raised 1 minimum(s):\n"
+        assert edits_markdown([edit], heading="Raised 1 dependency minimum:") == (
+            "Raised 1 dependency minimum:\n"
             "\n"
-            "| Manifest | Dependency | Change |\n"
+            "| Dependency | Minimum | Targets |\n"
             "|---|---|---|\n"
-            "| `libs/code/pyproject.toml` | `langsmith` | "
-            "`langsmith>=0.1.0` → `langsmith>=0.4.0` |"
+            f"| `langsmith` | {minimum} | `deepagents-code` |"
         )
+
+    def test_groups_dependencies_with_sorted_package_targets(self) -> None:
+        edits = [
+            raise_langchain_minimums.RequirementEdit(
+                manifest, name, f"{name}>=0.1,<1.0", f"{name}>=0.4,<1.0"
+            )
+            for manifest, name in [
+                ("libs/code/pyproject.toml", "langsmith"),
+                ("libs/deepagents/pyproject.toml", "langsmith"),
+                ("libs/code/pyproject.toml", "langgraph"),
+            ]
+        ]
+
+        result = edits_markdown(edits, heading="Raised 3 dependency minimums:")
+
+        assert result == (
+            "Raised 3 dependency minimums:\n\n"
+            "| Dependency | Minimum | Targets |\n"
+            "|---|---|---|\n"
+            "| `langgraph` | `>=0.1` → `>=0.4` | `deepagents-code` |\n"
+            "| `langsmith` | `>=0.1` → `>=0.4` | `deepagents-code`, `deepagents` |"
+        )
+        assert (
+            edits_markdown(
+                list(reversed(edits)), heading="Raised 3 dependency minimums:"
+            )
+            == result
+        )
+
+    def test_keeps_distinct_bounds_in_separate_dependency_rows(self) -> None:
+        edits = [
+            raise_langchain_minimums.RequirementEdit(
+                "libs/code/pyproject.toml",
+                "langsmith",
+                f"langsmith{old}",
+                f"langsmith{new}",
+            )
+            for old, new in [(">=0.2", ">=0.4"), (">=0.1", ">=0.4"), (">=0.1", ">=0.3")]
+        ]
+
+        assert edits_markdown(edits, heading="Raised 3 dependency minimums:") == (
+            "Raised 3 dependency minimums:\n\n"
+            "| Dependency | Minimum | Targets |\n"
+            "|---|---|---|\n"
+            "| `langsmith` | `>=0.1` → `>=0.3` | `deepagents-code` |\n"
+            "| `langsmith` | `>=0.1` → `>=0.4` | `deepagents-code` |\n"
+            "| `langsmith` | `>=0.2` → `>=0.4` | `deepagents-code` |"
+        )
+
+    def test_preserves_extras_and_markers_for_distinct_declarations(self) -> None:
+        identities = [
+            "langsmith",
+            'langsmith[otel]; python_version < "3.12"',
+            'langsmith[otel]; python_version >= "3.12"',
+            'langsmith; os_name == "a|b"',
+        ]
+        edits = []
+        for identity in identities:
+            name, separator, marker = identity.partition(";")
+            edits.append(
+                raise_langchain_minimums.RequirementEdit(
+                    "libs/code/pyproject.toml",
+                    "langsmith",
+                    f"{name}>=0.1,<1.0{separator}{marker}",
+                    f"{name}>=0.4,<1.0{separator}{marker}",
+                )
+            )
+
+        result = edits_markdown(edits, heading="Raised 4 dependency minimums:")
+
+        assert result.count("| `langsmith` | `>=0.1` → `>=0.4` |") == 1
+        assert "`deepagents-code`, " in result
+        assert '`deepagents-code` (extras: `otel`); `python_version < "3.12"`' in result
+        assert (
+            '`deepagents-code` (extras: `otel`); `python_version >= "3.12"`' in result
+        )
+        assert '`deepagents-code`; `os_name == "a\\|b"`' in result
 
 
 class TestParseDependencyCsv:
@@ -434,6 +552,32 @@ class TestRunNarrowing:
         monkeypatch.setattr(
             raise_langchain_minimums, "load_release_packages", lambda: {"libs/x": "pkg"}
         )
+
+    @pytest.mark.parametrize("count", [1, 2])
+    def test_summary_uses_natural_singular_and_plural(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
+    ) -> None:
+        names = ["langsmith", "langchain-core"][:count]
+        dependencies = ", ".join(f'"{name}>=0.1"' for name in names)
+        self._package(
+            tmp_path,
+            monkeypatch,
+            f'[project]\nname = "pkg"\ndependencies = [{dependencies}]\n',
+        )
+        monkeypatch.setattr(
+            raise_langchain_minimums,
+            "_fetch_available_versions",
+            lambda _: ({name: _versions("0.4") for name in names}, []),
+        )
+        outputs: dict[str, str] = {}
+        monkeypatch.setattr(
+            raise_langchain_minimums, "_write_output", outputs.__setitem__
+        )
+
+        assert _run("pkg", skip_dependent_locks=True) == 0
+        noun = "minimum" if count == 1 else "minimums"
+        assert outputs["summary"].startswith(f"Raised {count} dependency {noun}:\n")
+        assert "| Dependency | Minimum | Targets |" in outputs["summary"]
 
     def test_unknown_requested_name_fails_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -563,10 +707,12 @@ def test_main_passes_the_parsed_dependencies_to_run(
         narrow_to: frozenset[str] | None = None,
         *,
         skip_dependent_locks: bool = False,
+        check_resolution: bool = False,
     ) -> int:
         captured["package"] = package
         captured["narrow_to"] = narrow_to
         captured["skip_dependent_locks"] = skip_dependent_locks
+        captured["check_resolution"] = check_resolution
         return 0
 
     monkeypatch.setattr(raise_langchain_minimums, "_run", _fake_run)
@@ -589,6 +735,7 @@ def test_main_passes_the_parsed_dependencies_to_run(
         "package": "pkg",
         "narrow_to": frozenset({"langchain-core"}),
         "skip_dependent_locks": True,
+        "check_resolution": False,
     }
 
 
@@ -725,3 +872,100 @@ def test_workflow_options_match_release_labels() -> None:
     labels = set(load_release_packages().values())
 
     assert options - {"all"} == labels
+
+
+@pytest.mark.parametrize("failure", ["conflict", "tool", "baseline"])
+def test_resolution_filter_preserves_compatible_bumps_and_restores_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    original = (
+        '[project]\nname = "pkg"\n'
+        'dependencies = ["langchain-google-genai>=4.4.3,<5", "langsmith>=0.1"]\n'
+        "[project.optional-dependencies]\n"
+        'google = ["langchain-google-genai>=4.4.3,<5"]\n'
+    )
+    manifest = tmp_path / "pyproject.toml"
+    manifest.write_text(original)
+    monkeypatch.setattr(raise_langchain_minimums, "REPO_ROOT", tmp_path)
+    plan = _plan_manifest(
+        _load_scope("pyproject.toml"),
+        {"langchain-google-genai": _versions("4.5"), "langsmith": _versions("0.4")},
+    )
+
+    def resolves(*_: object, **__: object) -> bool:
+        if failure == "tool":
+            raise RuntimeError("network unavailable")
+        return failure != "baseline" and "genai>=4.5" not in manifest.read_text()
+
+    monkeypatch.setattr(raise_langchain_minimums, "_resolves", resolves)
+    if failure == "conflict":
+        plans, skipped = raise_langchain_minimums._compatible_plans(
+            [plan], skip_dependents=False
+        )
+        assert "langsmith>=0.4" in plans[0].new_text
+        assert plans[0].new_text.count("genai>=4.4.3,<5") == 2
+        assert {edit.dependency_name for edit in skipped} == {"langchain-google-genai"}
+    else:
+        with pytest.raises(RuntimeError):
+            raise_langchain_minimums._compatible_plans([plan], skip_dependents=False)
+    assert manifest.read_text() == original
+
+
+@pytest.mark.parametrize(
+    ("stderr", "conflict"),
+    [
+        ("No solution found when resolving dependencies", True),
+        ("network failed", False),
+    ],
+)
+def test_resolution_errors_are_not_silently_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: str, conflict: bool
+) -> None:
+    monkeypatch.setattr(raise_langchain_minimums, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(
+        raise_langchain_minimums, "lock_dirs_for", lambda *_, **__: ["."]
+    )
+    monkeypatch.setattr(raise_langchain_minimums, "python_version", lambda _: "3.14")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_, **__: subprocess.CompletedProcess([], 1, "", stderr),
+    )
+    if conflict:
+        assert not raise_langchain_minimums._resolves(
+            ["pyproject.toml"], skip_dependents=False
+        )
+    else:
+        with pytest.raises(RuntimeError, match="network failed"):
+            raise_langchain_minimums._resolves(
+                ["pyproject.toml"], skip_dependents=False
+            )
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_checked_run_reports_skipped_bumps_without_capping_requirements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow: bool
+) -> None:
+    package = TestRunNarrowing()
+    original = '[project]\nname = "pkg"\ndependencies = ["langsmith>=0.1,<1"]\n'
+    package._package(tmp_path, monkeypatch, original)
+    monkeypatch.setattr(
+        raise_langchain_minimums,
+        "_fetch_available_versions",
+        lambda _: ({"langsmith": _versions("0.4")}, []),
+    )
+    manifest = tmp_path / "libs/x/pyproject.toml"
+    monkeypatch.setattr(
+        raise_langchain_minimums,
+        "_resolves",
+        lambda *_, **__: allow or "langsmith>=0.4" not in manifest.read_text(),
+    )
+    outputs: dict[str, str] = {}
+    monkeypatch.setattr(raise_langchain_minimums, "_write_output", outputs.__setitem__)
+    assert _run("pkg", skip_dependent_locks=True, check_resolution=True) == 0
+    assert outputs["changed"] == str(allow).lower()
+    if allow:
+        assert "langsmith>=0.4,<1" in manifest.read_text()
+    else:
+        assert manifest.read_text() == original
+        assert "Skipped incompatible" in outputs["summary"]

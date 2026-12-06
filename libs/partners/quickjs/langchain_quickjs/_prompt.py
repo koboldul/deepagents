@@ -6,29 +6,72 @@ import contextlib
 import inspect
 import json
 import re
+import threading
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Literal, get_type_hints
 
+from langchain_core.utils.json_schema import dereference_refs
 from pydantic import TypeAdapter
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Sequence, Set as AbstractSet
 
     from langchain_core.tools import BaseTool
 
 _CAMEL_SEP = re.compile(r"[-_]([a-z])")
 _JS_IDENTIFIER = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_SCALAR_TYPES = {
+    "string": "string",
+    "integer": "number",
+    "number": "number",
+    "boolean": "boolean",
+    "null": "null",
+}
 _REPL_SYSTEM_PROMPT_TEMPLATE = (
     "### Interpreter\n\n"
     "{repl_intro_line}\n\n"
     "{state_persistence_line}\n"
     "- Top-level `await` works; Promises resolve before the call returns.\n"
-    "- Runtime sandbox: no built-in filesystem, network, stdlib, or wall-clock "
-    "APIs (`fetch`, `require`, `fs`, `process`, real `Date.now()` are "
-    "unavailable or stubbed).\n"
+    "- Make one `{tool_name}` call at a time: a call made while another runs "
+    "fails. For parallel work, use `Promise.allSettled` inside one call.\n"
+    "{sandbox_line}\n"
     "{side_effects_line}\n"
-    "- Timeout: {timeout}s per call. Memory: {memory_limit_mb} MB total.\n"
-    "- `console.log` output is captured and returned alongside the result."
+    "- {timeout_line}Memory: {memory_limit_mb} MB total.\n"
+    "{output_lines}"
 )
+_CONSOLE_OUTPUT_LINES = (
+    "- `console.log` output is captured and returned alongside the result.\n"
+    "- The returned value and the console output are each cut at "
+    "{max_result_chars:,} characters, ending in a `[truncated N chars]` marker. "
+    "Return or print only what you need: slice, summarize, or select fields in JS."
+)
+_RESULT_OUTPUT_LINES = (
+    "- The returned value is cut at {max_result_chars:,} characters, ending in a "
+    "`[truncated N chars]` marker. Return only what you need: slice, summarize, "
+    "or select fields in JS."
+)
+FS_SYSTEM_PROMPT = """
+
+### Files: `fs`
+
+`fs` is a global over this agent's files, the same files your file tools see. \
+Its functions return Promises, as Node's `fs/promises` does (`fs.promises` is \
+the same API), and read and write UTF-8 text only. Paths are absolute; relative \
+paths resolve from `/`.
+
+- `await fs.readFile(path)` returns the whole file as a string, without line \
+numbers or headers, as in `JSON.parse(await fs.readFile("/a.json"))`.
+- `await fs.writeFile(path, text)` creates or replaces a file, creating parent \
+directories.
+- `await fs.readdir(dir)` lists entry names. `await fs.access(path)` rejects \
+with `ENOENT` if the path is missing; as a boolean, \
+`await fs.access(path).then(() => true, () => false)`.
+- `await fs.rm(path, { recursive, force })` deletes as Node's does: a directory \
+needs `recursive: true`, and `force: true` ignores a missing path.
+- Errors are Node errors: check `err.code`, such as `ENOENT`, `EISDIR`, or \
+`EACCES`.
+- There are no sync functions such as `readFileSync`, no streams or callbacks, \
+and no `require`."""
 _SUBAGENT_SYSTEM_PROMPT_TEMPLATE = """
 
 ### Dispatching Subagents with `task`
@@ -92,19 +135,15 @@ itself is approval-gated.
 Hold your work in JS: an array of items in, an array of results out. Merge each
 dispatch result back onto its item. Multi-stage analysis means: run a pass,
 filter or regroup the array in JS, then run another pass over the survivors.
-
-You can run the whole workflow in one `{tool_name}` call or split it across
-several — both are fine. A single end-to-end script (generate, compare, pick a
-winner; or review every item, then synthesize) is clean when you can write it
-in one go; splitting is also fine when you want to inspect results between
-stages. Either way, don't redo work across calls — reuse what is already in
-scope (see "Reuse what earlier evals left in scope" below).
-
+{split_calls}
 #### Fan out with bounded concurrency
 
-Dispatch independent work in parallel with `Promise.all`, but in explicit
-batches around 10 so you do not launch hundreds of subagents at once. The bridge
-enforces a hard per-REPL cap of 32 concurrent subagent calls.
+Dispatch independent work in parallel with `Promise.allSettled`, so one failed
+dispatch doesn't lose the rest of the batch. Batches around 10 are a
+conservative recommendation, not a required limit; use larger batches when
+appropriate for the workload and its admission controls. The bridge enforces
+a per-REPL cap of {max_subagent_concurrency} concurrent subagent calls; excess
+calls wait for capacity.
 
 ```javascript
 const files = ["/src/a.ts", "/src/b.ts", "/src/c.ts"]; // found while exploring
@@ -112,7 +151,7 @@ const batchSize = 10;
 const reviewed = [];
 for (let i = 0; i < files.length; i += batchSize) {
   const batch = files.slice(i, i + batchSize);
-  reviewed.push(...(await Promise.all(batch.map(async (file) => {
+  const outcomes = await Promise.allSettled(batch.map(async (file) => {
     const result = await task({
       description: "Read " + file + " and review it for SQL injection. " +
         "Cite line numbers.",
@@ -137,8 +176,12 @@ for (let i = 0; i < files.length; i += batchSize) {
       },
     });
     return { file, ...result };
-  }))));
+  }));
+  reviewed.push(...outcomes.map((outcome, j) => outcome.status === "fulfilled"
+    ? outcome.value
+    : { file: batch[j], error: String(outcome.reason) }));
 }
+reviewed;
 ```
 
 #### Explore with your own tools first, then distribute
@@ -177,12 +220,13 @@ path if it is large). Assemble the results in JS.
 
 #### Compose multiple stages
 
-Filter the array in JS between passes. For example: first ask subagents for a
-cheap classification, filter to the risky items, then dispatch deeper reviews
-only for those items.
+Filter the fulfilled results in JS between passes. For example: first ask
+subagents for a cheap classification, filter to the risky items, then dispatch
+deeper reviews only for those items. Keep failed dispatches next to their
+inputs so they can be reported or retried.
 
 ```javascript
-const tagged = await Promise.all(files.map((file) =>
+const tagged = await Promise.allSettled(files.map((file) =>
   task({
     description: "Read " + file + " and classify it as handler, util, " +
       "test, or config.",
@@ -192,63 +236,33 @@ const tagged = await Promise.all(files.map((file) =>
       properties: { kind: { type: "string" }, risky: { type: "boolean" } },
       required: ["kind", "risky"],
     },
-  }).then((tag) => ({ file, ...tag }))
+  })
 ));
 
-const riskyHandlers = tagged.filter((it) => it.kind === "handler" && it.risky);
-const deepReviews = await Promise.all(riskyHandlers.map((it) =>
+const failed = files.filter((_, i) => tagged[i].status === "rejected");
+const riskyHandlers = files.filter((_, i) => tagged[i].status === "fulfilled" &&
+  tagged[i].value.kind === "handler" && tagged[i].value.risky);
+const reviews = await Promise.allSettled(riskyHandlers.map((file) =>
   task({
-    description: "Deep security review of " + it.file + ". Cite line numbers.",
+    description: "Deep security review of " + file + ". Cite line numbers.",
     subagentType: "reviewer",
-  }).then((review) => ({ ...it, review }))
+  })
 ));
+const deepReviews = reviews.map((outcome, i) =>
+  ({ file: riskyHandlers[i], ...outcome }));
+({ deepReviews, failed });
 ```
 
-#### Return results via the last expression, not `console.log`
+#### Return results via the last expression
 
 The value of the last expression in an `{tool_name}` call (or a resolved
 top-level `await`) is returned to you as the result. Make that final
 expression the variable holding your result and read it from there.
-`console.log` is only for incidental debugging: its output is capped and
-truncated, while the returned value is not, so never `console.log` your
-actual results.
+Use `console.log` only for incidental debugging.
 
-Keep large intermediate sets in JS variables and return only a compact
-summary or a small slice, not the entire dataset. To persist full output,
-have a subagent write it, or write it with your own file tool outside the
-`{tool_name}` call.
+{file_output}
 
-#### Reuse what earlier evals left in scope
-
-The REPL is persistent within a turn: every top-level variable, function, and
-class you declare is kept and is available in your next `{tool_name}` call
-(each is hoisted to global scope). So if a later step needs something an
-earlier eval produced or bound, **reference that variable by name** — do not
-write a new literal that re-types data a previous eval already returned or
-computed.
-
-If you catch yourself pasting a big array or object of values you produced in
-an earlier call, that is the tell: the variable is still in scope, so use it.
-Re-typing prior results as a fresh literal wastes tokens and drifts from what
-actually ran.
-
-```javascript
-// An earlier eval bound this:
-//   const auditResults = await Promise.all(files.map(/* ...audit... */));
-
-// A later eval — reference it; do NOT paste the findings back in as a literal:
-const findings = auditResults.flatMap((r) =>
-  r.findings.map((f) => ({ ...f, file: r.file }))
-);
-const verified = await Promise.all(findings.map((f) =>
-  task({
-    description: "Verify this finding: " + f.evidence,
-    subagentType: "verifier",
-  }).then((v) => ({ ...f, ...v }))
-));
-```
-
-#### When the user asks for a "workflow"
+{reuse_section}#### When the user asks for a "workflow"
 
 If the user's request mentions running a "workflow" (or otherwise uses the
 word "workflow"), fan the work out to subagents rather than doing it all
@@ -257,26 +271,101 @@ in the `{tool_name}` tool that dispatches subagents with `task()` and
 assembles their results. The point is to distribute the heavy work in
 parallel, not to grind through it one tool call at a time.
 """
+# Subagent-prompt pieces that only hold when REPL state outlives one call.
+_SPLIT_CALLS_PARAGRAPH = """
+You can run the whole workflow in one `{tool_name}` call or split it across
+several — both are fine. A single end-to-end script (generate, compare, pick a
+winner; or review every item, then synthesize) is clean when you can write it
+in one go; splitting is also fine when you want to inspect results between
+stages. Either way, don't redo work across calls — reuse what is already in
+scope (see "Reuse what earlier evals left in scope" below).
+"""
+_KEEP_IN_STATE_FILE_OUTPUT = """\
+Keep large data in a JS variable rather than returning it; it lasts as long
+as REPL state does (see the state rule above). Write output to a file only
+when it must outlive REPL state or another tool must read it."""
+_CALL_MODE_FILE_OUTPUT = """\
+Write output to a file only when a later call or another tool must read it."""
+_FS_FILE_ROUTE = "Use `fs.writeFile` for that."
+_SUBAGENT_FILE_ROUTE = """\
+For that, have a subagent write it, or write it with your own file tool once
+the `{tool_name}` call returns."""
+_REUSE_SECTION = """\
+#### Reuse what earlier evals left in scope
+
+While REPL state lasts (see the state rule above), every top-level variable,
+function, and class you declare is kept and is available in your next
+`{tool_name}` call. So if a later step needs something an earlier eval
+produced or bound, **reference that variable by name** — do not write a new
+literal that re-types data a previous eval already returned or computed.
+
+If you catch yourself pasting a big array or object of values you produced in
+an earlier call, that is the tell: the variable is still in scope, so use it.
+Re-typing prior results as a fresh literal wastes tokens and drifts from what
+actually ran.
+
+```javascript
+// An earlier eval bound these:
+//   const auditOutcomes = await Promise.allSettled(files.map(/* ...audit... */));
+
+// A later eval — reference them; do NOT paste the findings back in as a literal:
+const findings = auditOutcomes.flatMap((outcome, i) =>
+  outcome.status === "fulfilled"
+    ? outcome.value.findings.map((f) => ({ ...f, file: files[i] }))
+    : []
+);
+const verified = await Promise.allSettled(findings.map((f) =>
+  task({
+    description: "Verify this finding: " + f.evidence,
+    subagentType: "verifier",
+  })
+));
+verified.map((outcome, i) => ({ finding: findings[i], ...outcome }));
+```
+
+"""
 
 
 def render_repl_system_prompt(
     *,
     tool_name: str,
-    timeout: float,
+    timeout: float | None,
     memory_limit_mb: int,
+    max_result_chars: int,
     mode: Literal["thread", "turn", "call"],
     ptc_attached: bool = False,
+    files_attached: bool = False,
+    capture_console: bool = True,
 ) -> str:
     """Render the base REPL system prompt text for `CodeInterpreterMiddleware`.
 
     `ptc_attached` controls the "external side effects" bullet: when host
     tools are exposed as the `tools.*` namespace it points the model at the
     API reference; otherwise it states the REPL is pure computation.
+    Without `capture_console` the guest has no `console`, so the prompt
+    leaves it out.
     """
+    if files_attached:
+        sandbox_line = (
+            "- Runtime sandbox: no network, stdlib, or wall-clock APIs (`fetch`, "
+            "`process`, real `Date.now()` are unavailable or stubbed). Files are "
+            "reachable through `fs`, documented below."
+        )
+    else:
+        sandbox_line = (
+            "- Runtime sandbox: no built-in filesystem, network, stdlib, or wall-clock "
+            "APIs (`fetch`, `require`, `fs`, `process`, real `Date.now()` are "
+            "unavailable or stubbed)."
+        )
     if ptc_attached:
         side_effects_line = (
             "- External side effects from inside the REPL are only reachable "
             "via the `tools.*` namespace documented in the API reference below."
+        )
+    elif files_attached:
+        side_effects_line = (
+            "- Apart from `fs`, the REPL has no access to host tools or the "
+            "network. Return values to communicate results."
         )
     else:
         side_effects_line = (
@@ -311,17 +400,47 @@ def render_repl_system_prompt(
             "a single turn of conversation. They DO NOT persist across multiple turns."
         )
     return _REPL_SYSTEM_PROMPT_TEMPLATE.format(
+        tool_name=tool_name,
         repl_intro_line=repl_intro_line,
         state_persistence_line=state_persistence_line,
+        sandbox_line=sandbox_line,
         side_effects_line=side_effects_line,
-        timeout=timeout,
+        timeout_line=("" if timeout is None else f"Timeout: {timeout}s per call. "),
         memory_limit_mb=memory_limit_mb,
+        output_lines=(
+            _CONSOLE_OUTPUT_LINES if capture_console else _RESULT_OUTPUT_LINES
+        ).format(max_result_chars=max_result_chars),
     )
 
 
-def render_subagent_system_prompt(*, tool_name: str = "eval") -> str:
-    """Render guidance for the top-level QuickJS `task` global."""
-    return _SUBAGENT_SYSTEM_PROMPT_TEMPLATE.replace("{tool_name}", tool_name)
+def render_subagent_system_prompt(
+    *,
+    mode: Literal["thread", "turn", "call"],
+    tool_name: str = "eval",
+    max_subagent_concurrency: int = 32,
+    files_attached: bool = False,
+) -> str:
+    """Render guidance for the top-level QuickJS `task` global.
+
+    In `call` mode REPL state ends with each call, so advice that relies on
+    reusing variables across calls is left out.
+    """
+    persistent = mode != "call"
+    file_output = (
+        (_KEEP_IN_STATE_FILE_OUTPUT if persistent else _CALL_MODE_FILE_OUTPUT)
+        + "\n"
+        + (_FS_FILE_ROUTE if files_attached else _SUBAGENT_FILE_ROUTE)
+    )
+    prompt = (
+        _SUBAGENT_SYSTEM_PROMPT_TEMPLATE.replace(
+            "{split_calls}", _SPLIT_CALLS_PARAGRAPH if persistent else ""
+        )
+        .replace("{file_output}", file_output)
+        .replace("{reuse_section}", _REUSE_SECTION if persistent else "")
+    )
+    return prompt.replace("{tool_name}", tool_name).replace(
+        "{max_subagent_concurrency}", str(max_subagent_concurrency)
+    )
 
 
 def render_eval_tool_code_doc(*, mode: Literal["thread", "turn", "call"]) -> str:
@@ -344,7 +463,9 @@ def render_eval_tool_code_doc(*, mode: Literal["thread", "turn", "call"]) -> str
     )
 
 
-def render_eval_tool_description(*, mode: Literal["thread", "turn", "call"]) -> str:
+def render_eval_tool_description(
+    *, mode: Literal["thread", "turn", "call"], files_attached: bool = False
+) -> str:
     """Render the public eval tool description."""
     if mode == "call":
         state_line = (
@@ -363,9 +484,12 @@ def render_eval_tool_description(*, mode: Literal["thread", "turn", "call"]) -> 
         )
     return (
         "Execute JavaScript in a sandboxed REPL. "
-        f"{state_line} No filesystem, network, or real clock. "
+        f"{state_line} No {'' if files_attached else 'filesystem, '}network, "
+        "or real clock. "
         "Top-level `await` is supported; a final-expression Promise resolves "
-        "before the call returns."
+        "before the call returns. Only one call can run at a time: do not "
+        "issue parallel calls; use `Promise.allSettled` inside a single call "
+        "instead."
     )
 
 
@@ -384,21 +508,27 @@ def is_valid_ptc_tool_name(name: str) -> bool:
     return is_valid_js_identifier(to_camel_case(name))
 
 
-def render_ptc_prompt(tools: Sequence[BaseTool], *, tool_name: str = "eval") -> str:
-    """Build the `tools` namespace section of the system prompt."""
-    if not tools:
-        return ""
-    blocks: list[str] = []
-    for tool in tools:
-        camel = to_camel_case(tool.name)
-        schema = _safe_json_schema(tool)
-        return_type = _render_return_type(tool)
-        signature = _render_signature(camel, schema, return_type=return_type)
-        description = (
-            (tool.description or "").strip().splitlines()[0] if tool.description else ""
-        )
-        blocks.append(f"/** {description} */\n{signature}")
-    body = "\n\n".join(blocks)
+def render_ptc_prompt(
+    tools: Sequence[BaseTool],
+    *,
+    tool_name: str = "eval",
+    deferred: AbstractSet[str] = frozenset(),
+) -> str:
+    """Build the `tools` namespace section of the system prompt.
+
+    Tools named in `deferred` stay callable but are left out of the reference;
+    one line tells the model it can call them once tool search finds them.
+    """
+    listed = [tool for tool in tools if tool.name not in deferred]
+    search_line = (
+        "\n\nTools found through tool search can also be called from code as "
+        "`await tools.<camelCaseName>({ ... })`."
+        if len(listed) < len(tools)
+        else ""
+    )
+    if not listed:
+        return search_line
+    body = "\n\n".join(_render_tool_block(tool) for tool in listed)
     return (
         "\n\n"
         "### API Reference — `tools` namespace\n\n"
@@ -409,8 +539,10 @@ def render_ptc_prompt(tools: Sequence[BaseTool], *, tool_name: str = "eval") -> 
         "arrays, dicts as objects, and `None` as `null`. You do NOT need to "
         "`JSON.parse` results — they are already typed.\n\n"
         "Invocation pattern: `await tools.<name>({ ... })`.\n\n"
-        "- Use `await` to get tool results; combine with `Promise.all` for "
-        "independent calls so they run concurrently.\n"
+        "- Start independent calls together with `Promise.allSettled`, in "
+        "bounded batches for long lists, so one rejected call doesn't lose the "
+        "rest. Keep each input next to its outcome, and check fulfilled values "
+        "for tool-reported errors.\n"
         f"- If the task needs multiple tool calls, prefer one `{tool_name}` "
         "invocation that performs all of them rather than splitting the work "
         f"across multiple `{tool_name}` calls — each round-trip costs a model "
@@ -431,25 +563,84 @@ def render_ptc_prompt(tools: Sequence[BaseTool], *, tool_name: str = "eval") -> 
         "```typescript\n"
         'const users = await tools.findUsers({ name: "Ada" });\n'
         "const userId = users[0].id;\n"
-        "const [city, normalized] = await Promise.all([\n"
+        "const [city, normalized] = await Promise.allSettled([\n"
         "  tools.cityForUser({ user_id: userId }),\n"
         '  tools.normalize({ name: "Ada" }),\n'
         "]);\n"
-        "console.log({ city, normalized });\n"
+        "\n"
+        "// Long list: bound each batch and keep each id with its outcome.\n"
+        "const threads = [];\n"
+        "for (let i = 0; i < ids.length; i += 8) {\n"
+        "  const batch = ids.slice(i, i + 8);\n"
+        "  const outcomes = await Promise.allSettled(\n"
+        "    batch.map((id) => tools.getThread({ thread_id: id })),\n"
+        "  );\n"
+        "  threads.push(...outcomes.map((o, j) => ({ id: batch[j], ...o })));\n"
+        "}\n"
+        "({ city, normalized, threads });\n"
         "```\n\n"
         "```typescript\n"
         f"{body}\n"
         "```"
+        f"{search_line}"
     )
+
+
+# Rendered blocks, shared across middleware instances and threads so agents
+# rebuilt per run don't render them again. Keyed on what a block is built from.
+_TOOL_BLOCKS: OrderedDict[tuple[Any, ...], str] = OrderedDict()
+_TOOL_BLOCKS_LOCK = threading.Lock()
+_MAX_TOOL_BLOCKS = 256
+
+
+def _render_tool_block(tool: BaseTool) -> str:
+    key = _tool_block_key(tool)
+    if key is not None:
+        with _TOOL_BLOCKS_LOCK:
+            if (block := _TOOL_BLOCKS.get(key)) is not None:
+                _TOOL_BLOCKS.move_to_end(key)
+                return block
+    signature = _render_signature(
+        to_camel_case(tool.name),
+        _safe_json_schema(tool),
+        return_type=_render_return_type(tool),
+    )
+    description = (
+        (tool.description or "").strip().splitlines()[0] if tool.description else ""
+    )
+    block = f"/** {description} */\n{signature}"
+    if key is not None:
+        with _TOOL_BLOCKS_LOCK:
+            _TOOL_BLOCKS[key] = block
+            if len(_TOOL_BLOCKS) > _MAX_TOOL_BLOCKS:
+                _TOOL_BLOCKS.popitem(last=False)
+    return block
+
+
+def _tool_block_key(tool: BaseTool) -> tuple[Any, ...] | None:
+    """Key a tool's block by content; `None` (not cached) if that's unhashable."""
+    schema = tool.args_schema
+    if isinstance(schema, dict):  # e.g. MCP tools: key on the schema itself
+        schema = json.dumps(schema, sort_keys=True, default=str)
+    key = (tool.name, tool.description, schema, _return_annotation(tool))
+    try:
+        hash(key)
+    except TypeError:  # e.g. an `Annotated[..., {dict}]` return annotation
+        return None
+    return key
 
 
 def _safe_json_schema(tool: BaseTool) -> dict[str, Any] | None:
     try:
         if tool.args_schema is None:
             return None
-        model_json_schema = getattr(tool.args_schema, "model_json_schema", None)
+        schema = tool.tool_call_schema
+        # MCP adapters (and other dict-based tools) pass raw JSON Schema.
+        if isinstance(schema, dict):
+            return dereference_refs(schema)
+        model_json_schema = getattr(schema, "model_json_schema", None)
         if callable(model_json_schema):
-            return model_json_schema()
+            return dereference_refs(model_json_schema())
     except Exception:  # noqa: BLE001 — prompt rendering is best-effort
         return None
     return None
@@ -473,7 +664,7 @@ def _render_signature(
     for key, prop in props.items():
         optional = "" if key in required else "?"
         type_str = _json_schema_to_ts(prop)
-        desc = prop.get("description")
+        desc = prop.get("description") if isinstance(prop, dict) else None
         prefix = f"/**\n *{desc}\n */ " if desc else ""
         fields.append(f"  {prefix}{key}{optional}: {type_str};")
     body = "\n".join(fields) if fields else ""
@@ -482,62 +673,76 @@ def _render_signature(
     return f"tools.{fn_name}(input: {{\n{body}\n}}): {return_clause}"
 
 
-# Return types come from the tool's underlying function annotation. We feed
-# the annotation through `pydantic.TypeAdapter` to get a JSON Schema and
-# render it through the same `_json_schema_to_ts` we use for input args.
-# Compound shapes (TypedDict, BaseModel, recursive types) end up as `$ref`
-# in the schema and currently render as `unknown` — same behaviour as
-# nested-model input args. Until that path resolves `$ref` / `$defs`,
-# the simpler unified renderer is the right trade-off here.
+# Return types come from the tool's underlying function annotation (LangChain
+# has no output schema for function tools). We feed the annotation through
+# `pydantic.TypeAdapter` to get a JSON Schema and render it through the same
+# `_json_schema_to_ts` we use for input args.
+
+
+def _return_annotation(tool: BaseTool) -> Any:
+    target = getattr(tool, "func", None) or getattr(tool, "coroutine", None)
+    annotation = inspect.Signature.empty
+    if target is not None:
+        with contextlib.suppress(TypeError, ValueError, NameError):
+            signature = inspect.signature(target)
+            resolved = get_type_hints(target)
+            annotation = resolved.get("return", signature.return_annotation)
+    return annotation
 
 
 def _render_return_type(tool: BaseTool) -> str:
     """Render the return annotation as a TS type, defaulting to `unknown`."""
-    target = getattr(tool, "func", None) or getattr(tool, "coroutine", None)
-    if target is None:
-        return "unknown"
-    annotation = inspect.Signature.empty
-    with contextlib.suppress(TypeError, ValueError, NameError):
-        signature = inspect.signature(target)
-        resolved = get_type_hints(target)
-        annotation = resolved.get("return", signature.return_annotation)
+    annotation = _return_annotation(tool)
     if annotation is inspect.Signature.empty or annotation is Any:
         return "unknown"
     try:
         schema = TypeAdapter(annotation).json_schema()
     except Exception:  # noqa: BLE001 — schema generation is best-effort
         return "unknown"
-    return _json_schema_to_ts(schema)
+    return _json_schema_to_ts(dereference_refs(schema))
 
 
-def _json_schema_to_ts(prop: dict[str, Any]) -> str:
-    """Shallow JSON-Schema → TS type renderer."""
+def _json_schema_to_ts(prop: dict[str, Any] | bool) -> str:  # noqa: FBT001  # bool subschema
+    """JSON-Schema → TS type renderer for `$ref`-free (dereferenced) schemas."""
+    # Raw (e.g. MCP) schemas may use boolean subschemas: `true` means any value.
+    if not isinstance(prop, dict):
+        return "unknown"
+    if "const" in prop:
+        return json.dumps(prop["const"])
     if "enum" in prop:
         return " | ".join(json.dumps(v) for v in prop["enum"])
-    if "anyOf" in prop:
-        parts = [_json_schema_to_ts(part) for part in prop["anyOf"]]
-        return " | ".join(dict.fromkeys(parts))
+    for key, separator in (("anyOf", " | "), ("oneOf", " | "), ("allOf", " & ")):
+        if key in prop:
+            parts = [_json_schema_to_ts(part) for part in prop[key]]
+            return separator.join(dict.fromkeys(parts))
     t = prop.get("type")
-    if t == "string":
-        return "string"
-    if t in {"integer", "number"}:
-        return "number"
-    if t == "boolean":
-        return "boolean"
-    if t == "null":
-        return "null"
+    if t in _SCALAR_TYPES:
+        return _SCALAR_TYPES[t]
     if t == "array":
-        items = prop.get("items")
-        inner = _json_schema_to_ts(items) if isinstance(items, dict) else "unknown"
-        return f"{inner}[]"
+        return _render_array(prop.get("items"))
     if t == "object":
-        sub_props = prop.get("properties")
-        if isinstance(sub_props, dict) and sub_props:
-            required = set(prop.get("required", []))
-            fields = [
-                f"{k}{'' if k in required else '?'}: {_json_schema_to_ts(v)}"
-                for k, v in sub_props.items()
-            ]
-            return "{ " + "; ".join(fields) + " }"
-        return "Record<string, unknown>"
+        return _render_object(prop)
     return "unknown"
+
+
+def _render_array(items: Any) -> str:
+    if not isinstance(items, dict):
+        return "unknown[]"
+    inner = _json_schema_to_ts(items)
+    is_union = any(key in items for key in ("anyOf", "oneOf", "allOf", "enum"))
+    return f"({inner})[]" if is_union else f"{inner}[]"
+
+
+def _render_object(prop: dict[str, Any]) -> str:
+    sub_props = prop.get("properties")
+    if isinstance(sub_props, dict) and sub_props:
+        required = set(prop.get("required", []))
+        fields = [
+            f"{k}{'' if k in required else '?'}: {_json_schema_to_ts(v)}"
+            for k, v in sub_props.items()
+        ]
+        return "{ " + "; ".join(fields) + " }"
+    values = prop.get("additionalProperties")
+    if isinstance(values, dict) and values:
+        return f"Record<string, {_json_schema_to_ts(values)}>"
+    return "Record<string, unknown>"
