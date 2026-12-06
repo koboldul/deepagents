@@ -1,0 +1,40 @@
+{
+  "hooks": {
+    "agentStop": [
+      {
+        "bash": "QTERM_IN=$(cat); QTERM_BLOCKID=${QTERM_BLOCKID:-${QTERM_BLOCKID:-}}; (curl -s -X POST \"http://127.0.0.1:${QTERM_LOCAL_PORT}/api/hook/agent-state?hookEventName=agentStop\" -H 'Content-Type: application/json' -H \"X-Qterm-Local-Secret: ${QTERM_LOCAL_SECRET}\" -H \"X-Qterm-BlockId: ${QTERM_BLOCKID}\" -d \"$QTERM_IN\" \u003e/dev/null 2\u003e\u00261 \u0026) ; exit 0",
+        "powershell": "$body = [Console]::In.ReadToEnd(); $tmp = [System.IO.Path]::GetTempFileName(); [System.IO.File]::WriteAllText($tmp, $body, (New-Object System.Text.UTF8Encoding $false)); $inner = \"try { `$b = [System.IO.File]::ReadAllText('$tmp'); `$blockId = if (![string]::IsNullOrWhiteSpace(`$env:QTERM_BLOCKID)) { `$env:QTERM_BLOCKID } else { `$env:QTERM_BLOCKID }; `$uri = 'http://127.0.0.1:' + `$env:QTERM_LOCAL_PORT + '/api/hook/agent-state?hookEventName=agentStop'; `$h = @{ 'X-Qterm-BlockId' = [string]`$blockId; 'X-Qterm-Local-Secret' = [string]`$env:QTERM_LOCAL_SECRET }; Invoke-RestMethod -Uri `$uri -Method POST -Headers `$h -ContentType 'application/json' -Body `$b -TimeoutSec 3 | Out-Null } catch { } finally { Remove-Item '$tmp' -Force -ErrorAction SilentlyContinue }\"; Start-Process -WindowStyle Hidden -FilePath pwsh -ArgumentList @('-NoProfile','-NonInteractive','-Command',$inner) | Out-Null",
+        "timeoutSec": 2,
+        "type": "command"
+      }
+    ],
+    "notification": [
+      {
+        "bash": "QTERM_IN=$(cat); QTERM_BLOCKID=${QTERM_BLOCKID:-${QTERM_BLOCKID:-}}; (curl -s -X POST \"http://127.0.0.1:${QTERM_LOCAL_PORT}/api/hook/agent-state?hookEventName=notification\" -H 'Content-Type: application/json' -H \"X-Qterm-Local-Secret: ${QTERM_LOCAL_SECRET}\" -H \"X-Qterm-BlockId: ${QTERM_BLOCKID}\" -d \"$QTERM_IN\" \u003e/dev/null 2\u003e\u00261 \u0026) ; exit 0",
+        "matcher": "permission_prompt|elicitation_dialog",
+        "powershell": "$body = [Console]::In.ReadToEnd(); $tmp = [System.IO.Path]::GetTempFileName(); [System.IO.File]::WriteAllText($tmp, $body, (New-Object System.Text.UTF8Encoding $false)); $inner = \"try { `$b = [System.IO.File]::ReadAllText('$tmp'); `$blockId = if (![string]::IsNullOrWhiteSpace(`$env:QTERM_BLOCKID)) { `$env:QTERM_BLOCKID } else { `$env:QTERM_BLOCKID }; `$uri = 'http://127.0.0.1:' + `$env:QTERM_LOCAL_PORT + '/api/hook/agent-state?hookEventName=notification'; `$h = @{ 'X-Qterm-BlockId' = [string]`$blockId; 'X-Qterm-Local-Secret' = [string]`$env:QTERM_LOCAL_SECRET }; Invoke-RestMethod -Uri `$uri -Method POST -Headers `$h -ContentType 'application/json' -Body `$b -TimeoutSec 3 | Out-Null } catch { } finally { Remove-Item '$tmp' -Force -ErrorAction SilentlyContinue }\"; Start-Process -WindowStyle Hidden -FilePath pwsh -ArgumentList @('-NoProfile','-NonInteractive','-Command',$inner) | Out-Null",
+        "timeoutSec": 2,
+        "type": "command"
+      }
+    ],
+    "sessionEnd": [
+      {
+        "bash": "QTERM_IN=$(cat); QTERM_BLOCKID=${QTERM_BLOCKID:-${QTERM_BLOCKID:-}}; (curl -s -X POST \"http://127.0.0.1:${QTERM_LOCAL_PORT}/api/hook/agent-state?hookEventName=sessionEnd\" -H 'Content-Type: application/json' -H \"X-Qterm-Local-Secret: ${QTERM_LOCAL_SECRET}\" -H \"X-Qterm-BlockId: ${QTERM_BLOCKID}\" -d \"$QTERM_IN\" \u003e/dev/null 2\u003e\u00261 \u0026) ; exit 0",
+        "powershell": "$body = [Console]::In.ReadToEnd(); $tmp = [System.IO.Path]::GetTempFileName(); [System.IO.File]::WriteAllText($tmp, $body, (New-Object System.Text.UTF8Encoding $false)); $inner = \"try { `$b = [System.IO.File]::ReadAllText('$tmp'); `$blockId = if (![string]::IsNullOrWhiteSpace(`$env:QTERM_BLOCKID)) { `$env:QTERM_BLOCKID } else { `$env:QTERM_BLOCKID }; `$uri = 'http://127.0.0.1:' + `$env:QTERM_LOCAL_PORT + '/api/hook/agent-state?hookEventName=sessionEnd'; `$h = @{ 'X-Qterm-BlockId' = [string]`$blockId; 'X-Qterm-Local-Secret' = [string]`$env:QTERM_LOCAL_SECRET }; Invoke-RestMethod -Uri `$uri -Method POST -Headers `$h -ContentType 'application/json' -Body `$b -TimeoutSec 3 | Out-Null } catch { } finally { Remove-Item '$tmp' -Force -ErrorAction SilentlyContinue }\"; Start-Process -WindowStyle Hidden -FilePath pwsh -ArgumentList @('-NoProfile','-NonInteractive','-Command',$inner) | Out-Null",
+        "timeoutSec": 2,
+        "type": "command"
+      }
+    ],
+    "userPromptSubmitted": [
+      {
+        "bash": "QTERM_IN=$(cat); QTERM_BLOCKID=${QTERM_BLOCKID:-${QTERM_BLOCKID:-}}; (curl -s -X POST \"http://127.0.0.1:${QTERM_LOCAL_PORT}/api/hook/agent-state?hookEventName=userPromptSubmitted\" -H 'Content-Type: application/json' -H \"X-Qterm-Local-Secret: ${QTERM_LOCAL_SECRET}\" -H \"X-Qterm-BlockId: ${QTERM_BLOCKID}\" -d \"$QTERM_IN\" \u003e/dev/null 2\u003e\u00261 \u0026) ; exit 0",
+        "powershell": "$body = [Console]::In.ReadToEnd(); $tmp = [System.IO.Path]::GetTempFileName(); [System.IO.File]::WriteAllText($tmp, $body, (New-Object System.Text.UTF8Encoding $false)); $inner = \"try { `$b = [System.IO.File]::ReadAllText('$tmp'); `$blockId = if (![string]::IsNullOrWhiteSpace(`$env:QTERM_BLOCKID)) { `$env:QTERM_BLOCKID } else { `$env:QTERM_BLOCKID }; `$uri = 'http://127.0.0.1:' + `$env:QTERM_LOCAL_PORT + '/api/hook/agent-state?hookEventName=userPromptSubmitted'; `$h = @{ 'X-Qterm-BlockId' = [string]`$blockId; 'X-Qterm-Local-Secret' = [string]`$env:QTERM_LOCAL_SECRET }; Invoke-RestMethod -Uri `$uri -Method POST -Headers `$h -ContentType 'application/json' -Body `$b -TimeoutSec 3 | Out-Null } catch { } finally { Remove-Item '$tmp' -Force -ErrorAction SilentlyContinue }\"; Start-Process -WindowStyle Hidden -FilePath pwsh -ArgumentList @('-NoProfile','-NonInteractive','-Command',$inner) | Out-Null",
+        "timeoutSec": 2,
+        "type": "command"
+      }
+    ]
+  },
+  "qtermSchema": "qterm-schema-v8",
+  "qtermTransport": "trusted-local-env-v1",
+  "version": 1
+}
